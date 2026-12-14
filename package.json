@@ -1,0 +1,20 @@
+{
+  "name": "linea-gt",
+  "version": "1.0.0",
+  "description": "Linea GT - 3D Motorsport Racing Simulator in Three.js",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 5173",
+    "build": "vite build",
+    "build:single": "SINGLE_FILE=1 vite build --outDir dist-single",
+    "preview": "vite preview --host 0.0.0.0 --port 4173",
+    "test": "node --test tests/core.test.js"
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "vite": "^8.0.0",
+    "vite-plugin-singlefile": "^2.3.4"
+  }
+}
