@@ -15,6 +15,7 @@ import {
   applyWindFoliageShader,
   createRacingLineEnergyMaterial
 } from './shaders.js';
+import { loadGLB, extractInstancedParts } from './assetManager.js';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
@@ -423,10 +424,11 @@ function buildSculptedTerrain(circuitDef, spline, disposables) {
     map: tPBR.map,
     normalMap: tPBR.normalMap,
     roughnessMap: tPBR.roughnessMap,
-    normalScale: new THREE.Vector2(1.05, 1.05),
+    normalScale: new THREE.Vector2(0.32, 0.32),
     vertexColors: true,
-    roughness: 0.92,
-    metalness: 0.02
+    roughness: 0.96,
+    metalness: 0.0,
+    envMapIntensity: 0.45
   });
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
@@ -438,6 +440,8 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const root = new THREE.Group();
   root.name = `circuit-${circuitDef.id}`;
   const disposables = [];
+  let disposed = false;
+  const isDisposed = () => disposed;
   const asphaltPBR = getAsphaltPBR(circuitDef.trackColor);
   const windUniforms = {
     uTime: { value: 0 },
@@ -487,11 +491,11 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     color: new THREE.Color('#7a808a'),
     map: asphaltPBR.map,
     normalMap: asphaltPBR.normalMap,
-    normalScale: new THREE.Vector2(1.15, 1.15),
+    normalScale: new THREE.Vector2(0.26, 0.26),
     roughnessMap: asphaltPBR.roughnessMap,
-    roughness: 0.85,
-    metalness: 0.06,
-    envMapIntensity: 0.55,
+    roughness: 0.90,
+    metalness: 0.04,
+    envMapIntensity: 0.42,
     side: THREE.DoubleSide
   });
 
@@ -544,10 +548,13 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
       .replace(
         '#include <map_fragment>',
         `#include <map_fragment>
-        // Painted white FIA track edge sidelines & subtle dual tire racing groove
+        // Painted white FIA track edge sidelines & subtle dual tire racing groove + rubber marbling
         float edgeLine = smoothstep(0.022, 0.013, vRoadUv.y) + smoothstep(0.978, 0.987, vRoadUv.y);
         float groove = exp(-pow((abs(vRoadUv.y - 0.5) - 0.19) * 9.0, 2.0));
+        float rubberNoise = roadNoise(vTrackWorldPos.xz * 0.42);
+        float rubberMarble = smoothstep(0.16, 0.02, abs(vRoadUv.y - 0.5)) * smoothstep(0.28, 0.78, rubberNoise);
         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.72, groove * 0.42);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.76, rubberMarble * 0.34);
         diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.90, 0.94), clamp(edgeLine, 0.0, 0.85));
 
         float puddleNoise = roadNoise(vTrackWorldPos.xz * 0.085);
@@ -566,13 +573,23 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        float wetRough = mix(roughnessFactor, 0.18, uWetness);
+        float wetRough = mix(roughnessFactor, 0.30, uWetness);
         float pNoiseR = roadNoise(vTrackWorldPos.xz * 0.085);
         float pMaskR = smoothstep(0.42, 0.74, pNoiseR) * uPuddleStrength * uWetness;
-        roughnessFactor = mix(wetRough, 0.04, pMaskR);
+        roughnessFactor = mix(wetRough, 0.07, pMaskR);
         if (uSnowAmount > 0.05) {
           float rutR = texture2D(uSnowDeformTex, vRoadUv).r;
           roughnessFactor = mix(roughnessFactor, mix(0.75, 0.25, rutR), uSnowAmount * 0.5);
+        }`
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        if (uWetness > 0.01) {
+          float pNoiseN = roadNoise(vTrackWorldPos.xz * 0.085);
+          float pMaskN = smoothstep(0.42, 0.74, pNoiseN) * uPuddleStrength * uWetness;
+          float flatFactor = clamp(uWetness * 0.58 + pMaskN * 0.40, 0.0, 0.97);
+          normal = normalize(mix(normal, nonPerturbedNormal, flatFactor));
         }`
       )
       .replace(
@@ -635,8 +652,10 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     map: vergePBR.map,
     normalMap: vergePBR.normalMap,
     roughnessMap: vergePBR.roughnessMap,
-    normalScale: new THREE.Vector2(0.9, 0.9),
-    roughness: 0.92
+    normalScale: new THREE.Vector2(0.30, 0.30),
+    roughness: 0.96,
+    metalness: 0.0,
+    envMapIntensity: 0.45
   });
   disposables.push(apronMat);
 
@@ -866,6 +885,20 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   cross.castShadow = true;
   startGroup.add(pL, pR, cross, signMesh);
 
+  if (typeof window !== 'undefined') {
+    loadGLB('./assets/models/props/start_gantry.glb')
+      .then((gantryModel) => {
+        if (!gantryModel || isDisposed()) return;
+        pL.visible = false;
+        pR.visible = false;
+        cross.visible = false;
+        startGroup.remove(pL, pR, cross);
+        gantryModel.scale.set((startF.width + 4.8) / 20.0, 1.0, 1.0);
+        startGroup.add(gantryModel);
+      })
+      .catch(() => {});
+  }
+
   const sfStripTex = createCheckeredTexture();
   const sfStrip = new THREE.Mesh(
     new THREE.PlaneGeometry(startF.width - 0.5, 2.4),
@@ -900,8 +933,8 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   disposables.push(gantryMat, pillarGeo, crossGeo, signMesh.geometry, signMesh.material, sfStripTex, sfStrip.geometry, sfStrip.material, bulbGeo);
   root.add(startGroup);
 
-  // Realistic Biome Scenery Props (with AI PBR foliage/rocks/concrete & GPU wind vertex sway)
-  _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms);
+  // Realistic Biome Scenery Props (Blender/CC0 GLB InstancedMeshes + GPU wind sway)
+  _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms, isDisposed);
 
   // Animated 3D Optimal Racing Line Energy Flow Ribbon
   const lineGeo = buildRibbonGeometry(
@@ -1024,6 +1057,7 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   };
 
   const dispose = () => {
+    disposed = true;
     clearOverlayMarkers();
     for (const d of disposables) {
       if (d && typeof d.dispose === 'function') d.dispose();
@@ -1047,16 +1081,72 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   };
 }
 
-function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms) {
+function mountInstancedGLBProp(
+  root,
+  url,
+  matrices,
+  {
+    colors = null,
+    windUniforms = null,
+    rootAnchoredWind = false,
+    disposables,
+    isDisposed,
+    fallbackObjects = [],
+    receiveShadow = true,
+    castShadow = true,
+    skipSSAO = false,
+    envMapIntensity = 1.0,
+    colorTint = null
+  }
+) {
+  if (!matrices || matrices.length === 0 || typeof window === 'undefined') return;
+  loadGLB(url)
+    .then((gltfScene) => {
+      if (!gltfScene || (isDisposed && isDisposed())) return;
+      const parts = extractInstancedParts(gltfScene);
+      if (!parts.length) return;
+
+      for (const fb of fallbackObjects) {
+        if (fb) {
+          fb.visible = false;
+          if (fb.parent) fb.parent.remove(fb);
+        }
+      }
+
+      for (const part of parts) {
+        let mat = part.material;
+        if ('envMapIntensity' in mat) mat.envMapIntensity = envMapIntensity;
+        if (colorTint && mat.color) mat.color.multiply(new THREE.Color(colorTint));
+        if (windUniforms) {
+          mat = applyWindFoliageShader(mat, windUniforms, rootAnchoredWind);
+        }
+        const inst = new THREE.InstancedMesh(part.geometry, mat, matrices.length);
+        inst.castShadow = castShadow;
+        inst.receiveShadow = receiveShadow;
+        if (skipSSAO) inst.userData.skipSSAO = true;
+        for (let i = 0; i < matrices.length; i++) {
+          inst.setMatrixAt(i, matrices[i]);
+          if (colors && colors[i]) inst.setColorAt(i, colors[i]);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+        disposables.push(part.geometry, mat);
+        root.add(inst);
+      }
+    })
+    .catch(() => {});
+}
+
+function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms, isDisposed) {
   const N = spline.sampleCount;
   const dummy = new THREE.Object3D();
   const biome = circuitDef.biome;
   const isNight = !!weatherPreset.isNight || biome === 'bay';
   const concretePBR = getConcreteWallPBR(1, 1);
 
-  // Wind-Swept PBR Textured Foliage Trees (Textured Bark + 3 Higher-Detail Conifer Canopies)
+  // Wind-Swept PBR Trees (instanced GLB replacement for conifers/cypress/snow-spruce)
   if (['mountain', 'coastal', 'snow', 'rainforest', 'oval'].includes(biome)) {
-    const treeCount = 210;
+    const treeCount = 88;
     const trunkGeo = new THREE.CylinderGeometry(0.24, 0.42, 4.4, 8);
     const trunkMat = new THREE.MeshStandardMaterial({
       map: concretePBR.map,
@@ -1083,8 +1173,8 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
 
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
     const canopies = new THREE.InstancedMesh(tierGeo, tierMat, treeCount * 3);
-    trunks.castShadow = true;
-    canopies.castShadow = true;
+    trunks.castShadow = false;
+    canopies.castShadow = false;
     canopies.receiveShadow = true;
 
     const treePal = biome === 'snow'
@@ -1093,10 +1183,12 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
       ? ['#c4dec2', '#d7ead1', '#e5f2dc']
       : ['#c9dec5', '#daecd6', '#ecf5ea'];
     const cTmp = new THREE.Color();
+    const glbTreeMatrices = [];
+    const glbTreeColors = [];
 
     let cIdx = 0;
     for (let i = 0; i < treeCount; i++) {
-      const f = spline.frames[(i * 7 + 3) % N];
+      const f = spline.frames[(i * 15 + 3) % N];
       const side = (i % 2 === 0 ? 1 : -1);
       const distOut = f.width * 0.5 + 16 + ((i * 29) % 44);
       const hide = (f.isPitZone && side === (circuitDef.pitSide || 1)) || (biome === 'coastal' && side === 1);
@@ -1113,11 +1205,16 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
         continue;
       }
 
-      const scale = 0.85 + ((i * 13) % 10) * 0.09;
+      const scale = 0.90 + ((i * 13) % 10) * 0.09;
       const basePos = f.pos.clone().addScaledVector(f.right, side * distOut);
-      dummy.position.copy(basePos).addScaledVector(WORLD_UP, 2.0 * scale);
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, -0.35);
       dummy.scale.set(scale, scale, scale);
       dummy.rotation.set(0, i * 0.8, 0);
+      dummy.updateMatrix();
+      glbTreeMatrices.push(dummy.matrix.clone());
+      glbTreeColors.push(new THREE.Color().setHSL(0.28, 0.04, 0.90 + (i % 4) * 0.04));
+
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, 2.0 * scale);
       dummy.updateMatrix();
       trunks.setMatrixAt(i, dummy.matrix);
 
@@ -1141,11 +1238,29 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     if (canopies.instanceColor) canopies.instanceColor.needsUpdate = true;
     disposables.push(trunkGeo, trunkMat, tierGeo, tierMat);
     root.add(trunks, canopies);
+
+    const treeUrl = biome === 'snow'
+      ? './assets/models/props/tree_snow_spruce.glb'
+      : biome === 'coastal'
+        ? './assets/models/props/tree_cypress.glb'
+        : './assets/models/props/tree_fir.glb';
+    mountInstancedGLBProp(root, treeUrl, glbTreeMatrices, {
+      colors: glbTreeColors,
+      windUniforms,
+      rootAnchoredWind: true,
+      disposables,
+      isDisposed,
+      fallbackObjects: [trunks, canopies],
+      castShadow: false,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 0.72
+    });
   }
 
-  // Stratified Sandstone Buttes / Alpine Granite Crags (AI Rock Cliff PBR)
+  // Stratified Sandstone Spires / Alpine Granite Cliffs (instanced GLB)
   if (['mountain', 'desert', 'snow'].includes(biome)) {
-    const rockCount = 56;
+    const rockCount = 24;
     const rockGeo = biome === 'desert'
       ? new THREE.CylinderGeometry(8, 16, 38, 14, 3)
       : new THREE.IcosahedronGeometry(11, 2);
@@ -1160,30 +1275,74 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
       metalness: 0.04
     });
     const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
-    rocks.castShadow = true;
+    rocks.castShadow = false;
     rocks.receiveShadow = true;
+    const glbRockMatrices = [];
     for (let i = 0; i < rockCount; i++) {
-      const f = spline.frames[(i * 13 + 5) % N];
+      const f = spline.frames[(i * 23 + 5) % N];
       const side = (i % 2 === 0 ? -1 : 1);
       const distOut = f.width * 0.5 + 38 + ((i * 17) % 52);
-      dummy.position.copy(f.pos)
-        .addScaledVector(f.right, side * distOut)
-        .addScaledVector(WORLD_UP, biome === 'desert' ? 14 : 4);
-      const sx = 1.0 + ((i * 7) % 8) * 0.25;
-      const sy = 0.9 + ((i * 11) % 9) * 0.22;
+      const basePos = f.pos.clone().addScaledVector(f.right, side * distOut);
+      const sx = 0.9 + ((i * 7) % 8) * 0.16;
+      const sy = 0.85 + ((i * 11) % 9) * 0.15;
+
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, -1.5);
       dummy.scale.set(sx, sy, sx);
-      dummy.rotation.set(0.08, i * 0.9, 0.05);
+      dummy.rotation.set(0.03, i * 0.9, 0.02);
+      dummy.updateMatrix();
+      glbRockMatrices.push(dummy.matrix.clone());
+
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, biome === 'desert' ? 14 : 4);
       dummy.updateMatrix();
       rocks.setMatrixAt(i, dummy.matrix);
     }
     rocks.instanceMatrix.needsUpdate = true;
     disposables.push(rockGeo, rockMat);
     root.add(rocks);
+
+    const rockUrl = biome === 'desert'
+      ? './assets/models/props/rock_desert_spire.glb'
+      : './assets/models/props/rock_granite.glb';
+    mountInstancedGLBProp(root, rockUrl, glbRockMatrices, {
+      disposables,
+      isDisposed,
+      fallbackObjects: [rocks],
+      castShadow: false,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 0.75
+    });
   }
 
-  // Modern Glass Curtain-Wall Skyscrapers (City & Tokyo Bay — AI Facade PBR)
+  // Alpine Timber Chalets along Stelvio & Glacier slopes
+  if (biome === 'mountain' || biome === 'snow') {
+    const chaletMatrices = [];
+    const chaletCount = 12;
+    for (let i = 0; i < chaletCount; i++) {
+      const f = spline.frames[(i * 41 + 11) % N];
+      if (f.isPitZone) continue;
+      const side = i % 2 === 0 ? -1 : 1;
+      const base = f.pos.clone().addScaledVector(f.right, side * (f.width * 0.5 + 26));
+      const rotY = Math.atan2(f.tangent.x, f.tangent.z) + (side > 0 ? Math.PI : 0);
+      dummy.position.copy(base).addScaledVector(WORLD_UP, -0.45);
+      dummy.scale.set(1.0, 1.0, 1.0);
+      dummy.rotation.set(0, rotY, 0);
+      dummy.updateMatrix();
+      chaletMatrices.push(dummy.matrix.clone());
+    }
+    mountInstancedGLBProp(root, './assets/models/props/chalet_alpine.glb', chaletMatrices, {
+      disposables,
+      isDisposed,
+      castShadow: true,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 0.85
+    });
+  }
+
+  // Glass Curtain-Wall Skyscrapers (City & Tokyo Bay — instanced GLB)
   if (['city', 'bay'].includes(biome)) {
-    const bCount = 92;
+    const bCount = 42;
     const bGeo = new THREE.BoxGeometry(16, 1, 16);
     const facPBR = getBuildingFacadePBR(isNight);
     const bMat = new THREE.MeshStandardMaterial({
@@ -1198,33 +1357,53 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
       emissiveIntensity: isNight ? 1.45 : 0
     });
     const buildings = new THREE.InstancedMesh(bGeo, bMat, bCount);
-    buildings.castShadow = true;
+    buildings.castShadow = false;
     buildings.receiveShadow = true;
+    const skyMatrices = [];
     for (let i = 0; i < bCount; i++) {
-      const f = spline.frames[(i * 9 + 2) % N];
+      const f = spline.frames[(i * 17 + 2) % N];
       const side = (i % 2 === 0 ? 1 : -1);
       const distOut = f.width * 0.5 + 26 + ((i * 19) % 36);
       const h = 26 + ((i * 37) % 72);
       if (f.isPitZone && side === (circuitDef.pitSide || 1)) {
         dummy.position.set(0, -500, 0);
+        dummy.scale.set(0.01, 0.01, 0.01);
+        dummy.updateMatrix();
       } else {
-        dummy.position.copy(f.pos)
-          .addScaledVector(f.right, side * distOut)
-          .addScaledVector(WORLD_UP, h * 0.5 - 3);
+        const basePos = f.pos.clone().addScaledVector(f.right, side * distOut);
+        const rotY = Math.atan2(f.tangent.x, f.tangent.z);
+        dummy.position.copy(basePos).addScaledVector(WORLD_UP, -2.0);
+        const hScale = h / 44.0;
+        const wScale = 0.95 + (i % 3) * 0.28;
+        dummy.scale.set(wScale, hScale, wScale);
+        dummy.rotation.set(0, rotY, 0);
+        dummy.updateMatrix();
+        skyMatrices.push(dummy.matrix.clone());
+
+        dummy.position.copy(basePos).addScaledVector(WORLD_UP, h * 0.5 - 3);
+        dummy.scale.set(0.8 + (i % 3) * 0.35, h, 0.8 + ((i + 1) % 3) * 0.35);
+        dummy.updateMatrix();
       }
-      dummy.scale.set(0.8 + (i % 3) * 0.35, h, 0.8 + ((i + 1) % 3) * 0.35);
-      dummy.rotation.set(0, Math.atan2(f.tangent.x, f.tangent.z), 0);
-      dummy.updateMatrix();
       buildings.setMatrixAt(i, dummy.matrix);
     }
     buildings.instanceMatrix.needsUpdate = true;
     disposables.push(bGeo, bMat);
     root.add(buildings);
+
+    mountInstancedGLBProp(root, './assets/models/props/skyscraper_glass.glb', skyMatrices, {
+      disposables,
+      isDisposed,
+      fallbackObjects: [buildings],
+      castShadow: false,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 1.35
+    });
   }
 
-  // Architectural Tiered Grandstands (Stepped Seating Deck + Roof Canopy + Grounded Base)
+  // Blender-Sculpted Architectural Tiered Grandstands (Oval, Rainforest, City)
   if (['oval', 'rainforest', 'city'].includes(biome)) {
-    const standCount = biome === 'oval' ? 16 : 7;
+    const standCount = biome === 'oval' ? 12 : 6;
     const crowdTex = getGrandstandCrowdTex();
     const deckGeo = new THREE.BoxGeometry(10, 12, 28);
     const deckMat = new THREE.MeshStandardMaterial({ map: crowdTex, roughness: 0.78 });
@@ -1236,6 +1415,7 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     decks.castShadow = true;
     decks.receiveShadow = true;
     canopies.castShadow = true;
+    const standMatrices = [];
 
     for (let i = 0; i < standCount; i++) {
       const f = spline.frames[Math.floor((i / standCount) * N)];
@@ -1251,8 +1431,13 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
       const basePos = f.pos.clone().addScaledVector(f.right, side * (f.width * 0.5 + 19));
       const rotY = Math.atan2(f.tangent.x, f.tangent.z);
 
-      dummy.position.copy(basePos).addScaledVector(WORLD_UP, 1.5);
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, -0.2);
       dummy.scale.set(1, 1, 1);
+      dummy.rotation.set(0, rotY, 0);
+      dummy.updateMatrix();
+      standMatrices.push(dummy.matrix.clone());
+
+      dummy.position.copy(basePos).addScaledVector(WORLD_UP, 1.5);
       dummy.rotation.set(0, rotY, side * -0.18);
       dummy.updateMatrix();
       decks.setMatrixAt(i, dummy.matrix);
@@ -1266,11 +1451,21 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     canopies.instanceMatrix.needsUpdate = true;
     disposables.push(deckGeo, deckMat, canopyGeo, canopyMat);
     root.add(decks, canopies);
+
+    mountInstancedGLBProp(root, './assets/models/props/grandstand.glb', standMatrices, {
+      disposables,
+      isDisposed,
+      fallbackObjects: [decks, canopies],
+      castShadow: true,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 0.95
+    });
   }
 
-  // Trackside HDR Floodlights (Night, Bay, City, Oval)
+  // Trackside LED Street Lamps & Floodlights (Night, Bay, City, Oval)
   if (isNight || biome === 'bay' || biome === 'city' || biome === 'oval') {
-    const lampCount = 52;
+    const lampCount = 38;
     const poleGeo = new THREE.CylinderGeometry(0.14, 0.18, 9.0, 6);
     const poleMat = new THREE.MeshStandardMaterial({ color: '#64748b', metalness: 0.75 });
     const bulbGeo = new THREE.BoxGeometry(1.5, 0.34, 0.55);
@@ -1283,12 +1478,21 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     });
     const poles = new THREE.InstancedMesh(poleGeo, poleMat, lampCount);
     const bulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, lampCount);
+    const lampMatrices = [];
     for (let i = 0; i < lampCount; i++) {
       const f = spline.frames[Math.floor((i / lampCount) * N)];
       const side = i % 2 === 0 ? 1 : -1;
       const base = f.pos.clone().addScaledVector(f.right, side * (f.width * 0.5 + 6.5));
-      dummy.position.copy(base).addScaledVector(WORLD_UP, 4.5);
+      const inwardDir = f.right.clone().multiplyScalar(-side).normalize();
+      const lampRotY = Math.atan2(inwardDir.x, inwardDir.z);
+
+      dummy.position.copy(base).addScaledVector(inwardDir, 1.78).addScaledVector(WORLD_UP, -0.05);
       dummy.scale.set(1, 1, 1);
+      dummy.rotation.set(0, lampRotY, 0);
+      dummy.updateMatrix();
+      lampMatrices.push(dummy.matrix.clone());
+
+      dummy.position.copy(base).addScaledVector(WORLD_UP, 4.5);
       dummy.rotation.set(0, Math.atan2(f.tangent.x, f.tangent.z), 0);
       dummy.updateMatrix();
       poles.setMatrixAt(i, dummy.matrix);
@@ -1301,11 +1505,21 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     bulbs.instanceMatrix.needsUpdate = true;
     disposables.push(poleGeo, poleMat, bulbGeo, bulbMat);
     root.add(poles, bulbs);
+
+    mountInstancedGLBProp(root, './assets/models/props/street_lamp.glb', lampMatrices, {
+      disposables,
+      isDisposed,
+      fallbackObjects: [poles, bulbs],
+      castShadow: false,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 1.05
+    });
   }
 
-  // Coastal villas along Costa Azzurra
+  // Coastal villas along Costa Azzurra (instanced GLB)
   if (biome === 'coastal') {
-    const villaCount = 20;
+    const villaCount = 14;
     const vGeo = new THREE.BoxGeometry(11, 6.5, 14);
     const vMat = new THREE.MeshStandardMaterial({
       map: concretePBR.map,
@@ -1318,13 +1532,19 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     const roofMat = new THREE.MeshStandardMaterial({ color: '#b45332', roughness: 0.8 });
     const villas = new THREE.InstancedMesh(vGeo, vMat, villaCount);
     const roofs = new THREE.InstancedMesh(roofGeo, roofMat, villaCount);
+    const villaMatrices = [];
     for (let i = 0; i < villaCount; i++) {
-      const f = spline.frames[(i * 25 + 8) % N];
+      const f = spline.frames[(i * 35 + 8) % N];
       const base = f.pos.clone().addScaledVector(f.right, -(f.width * 0.5 + 24));
       const rotY = Math.atan2(f.tangent.x, f.tangent.z);
-      dummy.position.copy(base).addScaledVector(WORLD_UP, 2.5);
+
+      dummy.position.copy(base).addScaledVector(WORLD_UP, -0.5);
       dummy.scale.set(1, 1, 1);
       dummy.rotation.set(0, rotY, 0);
+      dummy.updateMatrix();
+      villaMatrices.push(dummy.matrix.clone());
+
+      dummy.position.copy(base).addScaledVector(WORLD_UP, 2.5);
       dummy.updateMatrix();
       villas.setMatrixAt(i, dummy.matrix);
 
@@ -1337,5 +1557,48 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     roofs.instanceMatrix.needsUpdate = true;
     disposables.push(vGeo, vMat, roofGeo, roofMat);
     root.add(villas, roofs);
+
+    mountInstancedGLBProp(root, './assets/models/props/villa_mediterranean.glb', villaMatrices, {
+      disposables,
+      isDisposed,
+      fallbackObjects: [villas, roofs],
+      castShadow: true,
+      receiveShadow: true,
+      skipSSAO: true,
+      envMapIntensity: 0.52,
+      colorTint: '#d4ccbe'
+    });
   }
+
+  // Blender-Sculpted FIA Safety Tire Barriers at Outer High-Curvature Corners
+  const cornerFrames = [];
+  const step = Math.max(4, Math.floor(N / 64));
+  for (let i = 0; i < N; i += step) {
+    const f = spline.frames[i];
+    if (Math.abs(f.curvature) > 0.012 && !f.isPitZone) {
+      cornerFrames.push(f);
+    }
+  }
+  const barrierPool = cornerFrames.length >= 8
+    ? cornerFrames.slice(0, 14)
+    : Array.from({ length: 14 }, (_, k) => spline.frames[Math.floor((k / 14) * N)]).filter((f) => !f.isPitZone);
+
+  const barrierMatrices = [];
+  for (const f of barrierPool) {
+    const side = f.curvature > 0 ? 1 : -1;
+    const base = f.pos.clone().addScaledVector(f.right, side * (f.width * 0.5 + 4.0));
+    const rotY = Math.atan2(f.tangent.x, f.tangent.z) + (side < 0 ? Math.PI : 0);
+    dummy.position.copy(base).addScaledVector(WORLD_UP, -0.02);
+    dummy.scale.set(1, 1, 1);
+    dummy.rotation.set(0, rotY, 0);
+    dummy.updateMatrix();
+    barrierMatrices.push(dummy.matrix.clone());
+  }
+  mountInstancedGLBProp(root, './assets/models/props/tire_barrier.glb', barrierMatrices, {
+    disposables,
+    isDisposed,
+    castShadow: true,
+    receiveShadow: true,
+    envMapIntensity: 0.75
+  });
 }

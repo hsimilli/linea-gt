@@ -1,6 +1,19 @@
 import * as THREE from 'three';
 import { Sky } from 'three/examples/jsm/objects/Sky.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { loadHDRI } from './assetManager.js';
+
+const WEATHER_HDRI_MAP = {
+  showroom: './assets/hdris/studio_showroom.hdr',
+  clear: './assets/hdris/daylight_clear.hdr',
+  sunset: './assets/hdris/golden_sunset.hdr',
+  night: './assets/hdris/night_city.hdr',
+  storm: './assets/hdris/night_city.hdr',
+  rain: './assets/hdris/overcast_rain.hdr',
+  overcast: './assets/hdris/overcast_rain.hdr',
+  heat: './assets/hdris/desert_sun.hdr',
+  snow: './assets/hdris/desert_sun.hdr'
+};
 
 export class EnvironmentManager {
   constructor(scene, renderer) {
@@ -9,6 +22,8 @@ export class EnvironmentManager {
     this.weather = null;
     this.time = 0;
     this.frameCounter = 0;
+    this._envLoadSeq = 0;
+    this._activeHdrUrl = null;
 
     this.pmrem = new THREE.PMREMGenerator(renderer);
     this.pmrem.compileEquirectangularShader();
@@ -580,14 +595,15 @@ export class EnvironmentManager {
     this.skyUniforms.uTopColor.value.set('#0b0e14');
     this.skyUniforms.uHorizonColor.value.set('#181f2c');
     this.skyUniforms.uNightStars.value = 0.0;
+    this.scene.background = null;
 
     this.scene.fog = new THREE.FogExp2('#0e121a', 0.011);
-    this.sunLight.intensity = 1.85;
+    this.sunLight.intensity = 1.05;
     this.sunLight.color.set('#fff9f0');
     this.sunLight.position.set(8, 14, 9);
     this.sunLight.target.position.set(0, 0, 0);
     this._setShadowExtent(8);
-    this.hemiLight.intensity = 0.72;
+    this.hemiLight.intensity = 0.52;
     this.rainLines.visible = false;
     this.snowPoints.visible = false;
     this.atmoUniforms.uColor.value.set('#8ab4f8');
@@ -603,7 +619,7 @@ export class EnvironmentManager {
     const stripMat = new THREE.MeshStandardMaterial({
       color: '#ffffff',
       emissive: new THREE.Color('#f4f8ff'),
-      emissiveIntensity: 4.5,
+      emissiveIntensity: 3.2,
       roughness: 0.1
     });
     const stripGeo = new THREE.BoxGeometry(8, 0.15, 0.55);
@@ -614,14 +630,26 @@ export class EnvironmentManager {
     }
     this.envRT = this.pmrem.fromScene(studioEnv, 0.03);
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = 1.05;
+    this.scene.environmentIntensity = 0.65;
     studioEnv.dispose();
     stripGeo.dispose();
     stripMat.dispose();
+
+    const seq = ++this._envLoadSeq;
+    const hdrUrl = WEATHER_HDRI_MAP.showroom;
+    loadHDRI(hdrUrl, this.renderer, this.pmrem)
+      .then((hdr) => {
+        if (!hdr || seq !== this._envLoadSeq) return;
+        this.scene.environment = hdr.envTexture;
+        this.scene.environmentIntensity = 0.62;
+        this._activeHdrUrl = hdrUrl;
+      })
+      .catch(() => {});
   }
 
   applyWeather(weatherPreset) {
     this.weather = weatherPreset;
+    this.scene.background = null;
     const elev = THREE.MathUtils.degToRad(weatherPreset.sunElev || 38);
     const az = THREE.MathUtils.degToRad(weatherPreset.sunAzimuth || 40);
     this.sunDirVec = new THREE.Vector3(
@@ -687,7 +715,7 @@ export class EnvironmentManager {
     this.headlightL.intensity = headOn ? 8.2 : 0.0;
     this.headlightR.intensity = headOn ? 8.2 : 0.0;
 
-    // Bake HDR PMREM Environment from active Sky for PBR ambient reflections
+    // Sync PMREM fallback while photographic Poly Haven .hdr loads
     if (this.envRT) {
       this.envRT.dispose();
       this.envRT = null;
@@ -709,6 +737,30 @@ export class EnvironmentManager {
     this.envRT = this.pmrem.fromScene(bakeScene, 0.04);
     this.scene.environment = this.envRT.texture;
     this.scene.environmentIntensity = isNight ? 0.62 : 0.65;
+
+    const seq = ++this._envLoadSeq;
+    const hdrUrl = WEATHER_HDRI_MAP[weatherPreset.id] || WEATHER_HDRI_MAP.clear;
+    loadHDRI(hdrUrl, this.renderer, this.pmrem)
+      .then((hdr) => {
+        if (!hdr || seq !== this._envLoadSeq) return;
+        this.scene.environment = hdr.envTexture;
+        this.scene.environmentIntensity = isNight
+          ? 0.65
+          : (weatherPreset.rainIntensity > 0.2 || weatherPreset.id === 'overcast')
+            ? 0.78
+            : 0.90;
+        this.scene.background = hdr.bgTexture;
+        this.scene.backgroundBlurriness = 0.0;
+        this.scene.backgroundIntensity = isNight
+          ? 0.52
+          : (weatherPreset.rainIntensity > 0.2 || weatherPreset.id === 'overcast')
+            ? 0.78
+            : 0.94;
+        this.physicalSky.visible = false;
+        this.skyDome.visible = false;
+        this._activeHdrUrl = hdrUrl;
+      })
+      .catch(() => {});
   }
 
   update(dt, camera, focusCarState, allCars, circuitBuilt, trackSpline, quality = 'high') {
@@ -916,7 +968,9 @@ export class EnvironmentManager {
     cam.lookAt(lookTarget);
 
     const prevRoofVis = carVisual && carVisual.roofGroup ? carVisual.roofGroup.visible : true;
+    const prevGlbVis = carVisual && carVisual.glbGroup ? carVisual.glbGroup.visible : true;
     if (carVisual && carVisual.roofGroup) carVisual.roofGroup.visible = false;
+    if (carVisual && carVisual.glbGroup) carVisual.glbGroup.visible = false;
 
     const prevTarget = this.renderer.getRenderTarget();
     const prevScissor = this.renderer.getScissorTest();
@@ -928,6 +982,7 @@ export class EnvironmentManager {
     this.renderer.setScissorTest(prevScissor);
 
     if (carVisual && carVisual.roofGroup) carVisual.roofGroup.visible = prevRoofVis;
+    if (carVisual && carVisual.glbGroup) carVisual.glbGroup.visible = prevGlbVis;
   }
 
   dispose() {

@@ -11,6 +11,7 @@ import {
   createGhostHologramMaterial,
   createExhaustFlameMaterial
 } from './shaders.js';
+import { loadGLB } from './assetManager.js';
 
 function smoothstep(a, b, x) {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
@@ -113,6 +114,16 @@ export class CarVisual {
     this.chassisGroup = new THREE.Group();
     this.root.add(this.chassisGroup);
 
+    this.proceduralGroup = new THREE.Group();
+    this.glbGroup = new THREE.Group();
+    this.cockpitHudGroup = new THREE.Group();
+    this.flameGroup = new THREE.Group();
+    this.chassisGroup.add(this.proceduralGroup, this.glbGroup, this.cockpitHudGroup, this.flameGroup);
+
+    this.glbLoaded = false;
+    this.glbBindings = null;
+    this.contactShadowMesh = null;
+
     this.deformableMeshes = [];
     this.wheels = [];
     this.wheelSpinMeshes = [];
@@ -160,6 +171,310 @@ export class CarVisual {
     this._buildLightsAndExhaust();
     this.applyCustomization(customization);
     this.updateDash(950, 1, 0, 2);
+    this._loadCarGLB();
+  }
+
+  _loadCarGLB() {
+    if (typeof window === 'undefined' || !this.carDef?.id) return;
+    const url = `./assets/models/cars/${this.carDef.id}.glb`;
+    loadGLB(url, { cloneMaterials: true })
+      .then((gltfScene) => {
+        if (!gltfScene || this._disposed) return;
+
+        const mountGroup = new THREE.Group();
+        mountGroup.add(gltfScene);
+        this.proceduralGroup.visible = false;
+        this.glbLoaded = true;
+        if (this.cockpitHudGroup) this.cockpitHudGroup.visible = false;
+
+        if (this.isGhost) {
+          const ghostMat = createGhostHologramMaterial(this.shaderUniforms, '#38bdf8');
+          gltfScene.traverse((obj) => {
+            if (obj.isMesh) {
+              obj.material = ghostMat;
+              obj.castShadow = false;
+              obj.receiveShadow = false;
+            }
+          });
+          this.glbGroup.add(mountGroup);
+          return;
+        }
+
+        const isMultiPart = !!(gltfScene.getObjectByName('WheelFrontL') || gltfScene.getObjectByName('BodyHood'));
+        if (isMultiPart) {
+          this._bindMultiPartGLB(gltfScene, mountGroup);
+        } else {
+          this._bindSingleMeshGLB(gltfScene, mountGroup);
+        }
+
+        this.glbGroup.add(mountGroup);
+        this.applyCustomization(this.customization);
+      })
+      .catch((err) => {
+        console.warn(`Fallback to procedural chassis for ${this.carDef?.id}:`, err);
+      });
+  }
+
+  _bindMultiPartGLB(gltfScene, mountGroup) {
+    mountGroup.updateMatrixWorld(true);
+    const fullBox = new THREE.Box3().setFromObject(gltfScene);
+
+    const primaryPaintMats = new Set();
+    const accentPaintMats = new Set();
+    const rimMats = new Set();
+    const origNormalMaps = new Map();
+    const newCaliperMats = [];
+    const newDiscMats = [];
+    const newTailLightMats = [];
+    const newDeformable = [];
+
+    const classifyPanelZone = (name) => {
+      if (name.includes('Hood')) return 'hood';
+      if (name.includes('DoorL')) return 'left';
+      if (name.includes('DoorR')) return 'right';
+      if (name.includes('Rear')) return 'rear';
+      return 'front';
+    };
+
+    gltfScene.traverse((obj) => {
+      if (!obj.isMesh) return;
+      const oname = obj.name || '';
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (!m) continue;
+        const mname = (m.name || '').toLowerCase();
+        if (mname.startsWith('paint 1')) {
+          primaryPaintMats.add(m);
+          if (!origNormalMaps.has(m)) origNormalMaps.set(m, m.normalMap || null);
+          m.envMapIntensity = 1.22;
+        } else if (mname.startsWith('paint 2')) {
+          accentPaintMats.add(m);
+          m.envMapIntensity = 1.1;
+        } else if (mname.startsWith('rim')) {
+          rimMats.add(m);
+          m.envMapIntensity = 1.15;
+        } else if (mname === 'brake') {
+          newCaliperMats.push(m);
+        } else if (mname === 'disc') {
+          m.emissive = new THREE.Color('#ff3d00');
+          m.emissiveIntensity = 0.0;
+          newDiscMats.push(m);
+        } else if (mname.includes('brakelight')) {
+          m.color?.set('#990a16');
+          m.emissive = new THREE.Color('#ff1424');
+          m.emissiveIntensity = 1.9;
+          m.toneMapped = false;
+          newTailLightMats.push(m);
+        } else if (mname.includes('headlight')) {
+          m.emissive = new THREE.Color('#eef6ff');
+          m.emissiveIntensity = 3.0;
+          m.toneMapped = false;
+        } else if (mname.includes('glass')) {
+          m.envMapIntensity = 1.2;
+          obj.userData.skipSSAO = true;
+        }
+      }
+
+      if (
+        oname === 'BodyHood' ||
+        oname === 'BodyDoorLColor1' ||
+        oname === 'BodyDoorRColor1' ||
+        oname === 'BodyRearPanelsColor1' ||
+        oname === 'BodyRoofPanel' ||
+        oname === 'BodyPanelsColor2'
+      ) {
+        obj.geometry = obj.geometry.clone();
+        obj.userData.clonedGeometry = true;
+        obj.userData.deformable = true;
+        obj.userData.zone = classifyPanelZone(oname);
+        obj.userData.restPos = new Float32Array(obj.geometry.attributes.position.array);
+        newDeformable.push(obj);
+      }
+    });
+
+    // Re-pivot wheels around true tire+rim geometric center in glbGroup space
+    const newSteerGroups = [];
+    const newSpinGroups = [];
+    for (const { name, isFront } of [
+      { name: 'WheelFrontL', isFront: true },
+      { name: 'WheelFrontR', isFront: true },
+      { name: 'WheelRearL', isFront: false },
+      { name: 'WheelRearR', isFront: false }
+    ]) {
+      const wNode = gltfScene.getObjectByName(name);
+      if (!wNode) continue;
+      const box = new THREE.Box3();
+      let hasPts = false;
+      wNode.traverse((ch) => {
+        if (ch.isMesh && !ch.name.toLowerCase().includes('pad')) {
+          box.expandByObject(ch);
+          hasPts = true;
+        }
+      });
+      if (!hasPts) box.setFromObject(wNode);
+      const cWorld = box.getCenter(new THREE.Vector3());
+      const cLocal = mountGroup.worldToLocal(cWorld.clone());
+
+      const steerGroup = new THREE.Group();
+      steerGroup.position.copy(cLocal);
+      mountGroup.add(steerGroup);
+
+      const spinGroup = new THREE.Group();
+      steerGroup.add(spinGroup);
+
+      const directKids = [...wNode.children];
+      for (const ch of directKids) {
+        if (ch.name.toLowerCase().includes('pad')) {
+          steerGroup.attach(ch);
+        } else {
+          spinGroup.attach(ch);
+        }
+      }
+      if (wNode.isMesh) {
+        spinGroup.attach(wNode);
+      }
+
+      newSpinGroups.push(spinGroup);
+      if (isFront) newSteerGroups.push(steerGroup);
+    }
+
+    // Re-pivot steering wheel around column axis
+    const swCyl = gltfScene.getObjectByName('InteriorSteeringCylinder');
+    const swBase = gltfScene.getObjectByName('InteriorSteeringBase');
+    if (swCyl) {
+      const swBox = new THREE.Box3().setFromObject(swCyl);
+      const swCenterW = swBox.getCenter(new THREE.Vector3());
+      const swCenterL = mountGroup.worldToLocal(swCenterW.clone());
+      const swPivot = new THREE.Group();
+      swPivot.position.copy(swCenterL);
+      if (swBase) {
+        const bPos = mountGroup.worldToLocal(new THREE.Box3().setFromObject(swBase).getCenter(new THREE.Vector3()));
+        const axisLocal = swCenterL.clone().sub(bPos).normalize();
+        if (axisLocal.lengthSq() > 0.5) {
+          swPivot.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), axisLocal);
+        }
+      }
+      mountGroup.add(swPivot);
+      swPivot.attach(swCyl);
+      this.steeringWheelGroup = swPivot;
+    }
+
+    // Re-pivot windshield wipers cleanly
+    const wipers = gltfScene.getObjectByName('BodyWindshieldWipers');
+    if (wipers) {
+      const wBox = new THREE.Box3().setFromObject(wipers);
+      const pWorld = new THREE.Vector3(
+        0.5 * (wBox.min.x + wBox.max.x),
+        wBox.min.y,
+        wBox.max.z
+      );
+      const wPivot = new THREE.Group();
+      wPivot.position.copy(mountGroup.worldToLocal(pWorld));
+      mountGroup.add(wPivot);
+      wPivot.attach(wipers);
+      wPivot.userData.glbWiper = true;
+      this.wiperArms = [wPivot];
+    }
+
+    // Align exhaust flames just behind rear bumper using pure car-local fullBox
+    for (let i = 0; i < this.exhaustFlames.length; i++) {
+      const fl = this.exhaustFlames[i];
+      const sx = i === 0 ? -0.36 : 0.36;
+      fl.position.set(sx, fullBox.min.y + 0.22, fullBox.max.z + 0.06);
+    }
+
+    if (newSteerGroups.length > 0) this.frontWheelSteerGroups = newSteerGroups;
+    if (newSpinGroups.length > 0) this.wheelSpinMeshes = newSpinGroups;
+    if (newCaliperMats.length > 0) this.caliperMats = newCaliperMats;
+    if (newDiscMats.length > 0) this.brakeDiscMats = newDiscMats;
+    if (newTailLightMats.length > 0) this.tailLightMats = newTailLightMats;
+    if (newDeformable.length > 0) this.deformableMeshes = newDeformable;
+
+    this.glbBindings = {
+      isMultiPart: true,
+      primaryPaintMats: [...primaryPaintMats],
+      accentPaintMats: [...accentPaintMats],
+      rimMats: [...rimMats],
+      origNormalMaps
+    };
+  }
+
+  _bindSingleMeshGLB(gltfScene, mountGroup) {
+    mountGroup.updateMatrixWorld(true);
+
+    const primaryPaintMats = [];
+    const origNormalMaps = new Map();
+    const newDeformable = [];
+
+    gltfScene.traverse((obj) => {
+      if (!obj.isMesh) return;
+      const srcMat = Array.isArray(obj.material) ? obj.material[0] : obj.material;
+      if (srcMat) {
+        const phys = new THREE.MeshPhysicalMaterial({
+          color: srcMat.color ? srcMat.color.clone() : new THREE.Color('#ffffff'),
+          map: srcMat.map || null,
+          normalMap: srcMat.normalMap || null,
+          roughnessMap: srcMat.roughnessMap || null,
+          metalnessMap: srcMat.metalnessMap || null,
+          aoMap: srcMat.aoMap || null,
+          emissiveMap: srcMat.emissiveMap || null,
+          emissive: srcMat.emissive ? srcMat.emissive.clone() : new THREE.Color('#000000'),
+          roughness: srcMat.roughness ?? 0.24,
+          metalness: srcMat.metalness ?? 0.35,
+          clearcoat: 0.92,
+          clearcoatRoughness: 0.06,
+          envMapIntensity: 1.25
+        });
+        obj.material = phys;
+        primaryPaintMats.push(phys);
+        origNormalMaps.set(phys, phys.normalMap || null);
+      }
+
+      obj.geometry = obj.geometry.clone();
+      obj.userData.clonedGeometry = true;
+      obj.userData.deformable = true;
+      obj.userData.zone = 'all';
+      obj.userData.restPos = new Float32Array(obj.geometry.attributes.position.array);
+      newDeformable.push(obj);
+    });
+
+    // Attach crisp aligned HDR rear brake strips & exhaust flames flush to rear bumper
+    const box = new THREE.Box3().setFromObject(gltfScene);
+    const size = box.getSize(new THREE.Vector3());
+    const newTailLightMats = [];
+    for (const sx of [-1, 1]) {
+      const tm = new THREE.MeshStandardMaterial({
+        color: '#880814',
+        emissive: new THREE.Color('#ff1424'),
+        emissiveIntensity: 1.8,
+        toneMapped: false
+      });
+      newTailLightMats.push(tm);
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(size.x * 0.22, 0.036, 0.04), tm);
+      bar.position.set(sx * size.x * 0.30, box.min.y + size.y * 0.45, box.max.z - 0.03);
+      bar.userData.clonedGeometry = true;
+      mountGroup.add(bar);
+    }
+
+    for (let i = 0; i < this.exhaustFlames.length; i++) {
+      const fl = this.exhaustFlames[i];
+      const sx = (i === 0 ? -1 : 1) * size.x * 0.19;
+      fl.position.set(sx, box.min.y + 0.20, box.max.z + 0.06);
+    }
+
+    this.frontWheelSteerGroups = [];
+    this.wheelSpinMeshes = [];
+    this.wiperArms = [];
+    if (newTailLightMats.length > 0) this.tailLightMats = newTailLightMats;
+    if (newDeformable.length > 0) this.deformableMeshes = newDeformable;
+
+    this.glbBindings = {
+      isMultiPart: false,
+      primaryPaintMats,
+      accentPaintMats: [],
+      rimMats: [],
+      origNormalMaps
+    };
   }
 
   _buildMaterials() {
@@ -266,6 +581,7 @@ export class CarVisual {
     plane.rotation.x = -Math.PI / 2;
     plane.position.set(0, 0.025, 0);
     plane.userData.skipSSAO = true;
+    this.contactShadowMesh = plane;
     this.root.add(plane);
   }
 
@@ -301,7 +617,7 @@ export class CarVisual {
     const pan = new THREE.Mesh(new THREE.BoxGeometry(p.width * 0.86, 0.14, 4.1), this.trimMat);
     pan.position.set(0, 0.24, -0.02);
     pan.castShadow = true;
-    this.chassisGroup.add(pan);
+    this.proceduralGroup.add(pan);
 
     for (const sx of [-1, 1]) {
       for (const az of [fAxle, rAxle]) {
@@ -312,7 +628,7 @@ export class CarVisual {
         liner.rotation.z = Math.PI / 2;
         liner.rotation.x = Math.PI / 2;
         liner.position.set(sx * (hw - 0.18), 0.33, az);
-        this.chassisGroup.add(liner);
+        this.proceduralGroup.add(liner);
       }
     }
 
@@ -330,7 +646,7 @@ export class CarVisual {
       'front',
       this.bodyMat
     );
-    this.chassisGroup.add(frontBumper);
+    this.proceduralGroup.add(frontBumper);
     this.deformableMeshes.push(frontBumper);
 
     // Recessed Front Honeycomb Air Intake + Carbon Splitter
@@ -343,7 +659,7 @@ export class CarVisual {
     splitter.scale.set(1, 1, 0.52);
     splitter.position.set(0, 0.175, -1.96);
     splitter.castShadow = true;
-    this.chassisGroup.add(grille, splitter);
+    this.proceduralGroup.add(grille, splitter);
 
     // Front Aero Canards (GT3 / LMP / Hypercar)
     if (p.canards) {
@@ -353,7 +669,7 @@ export class CarVisual {
         can.position.set(sx * (hw * 0.88), 0.31, -2.02);
         can.rotation.z = sx * 0.18;
         can.rotation.y = sx * -0.25;
-        this.chassisGroup.add(can);
+        this.proceduralGroup.add(can);
       }
     }
 
@@ -374,7 +690,7 @@ export class CarVisual {
       'hood',
       this.bodyMat
     );
-    this.chassisGroup.add(hoodMesh);
+    this.proceduralGroup.add(hoodMesh);
     this.deformableMeshes.push(hoodMesh);
 
     // 3. Sculpted Left & Right Body Flanks with Wheel-Arch Cutouts & Side Intakes (zones: 'left', 'right')
@@ -397,14 +713,14 @@ export class CarVisual {
         this.bodyMat,
         sideSign < 0
       );
-      this.chassisGroup.add(flank);
+      this.proceduralGroup.add(flank);
       this.deformableMeshes.push(flank);
 
       // Carbon Side-Skirt Aero Blade
       const skirt = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.035, wb - wheelR * 1.9), this.carbonMat);
       skirt.position.set(sideSign * (hw + 0.03), 0.185, 0);
       skirt.castShadow = true;
-      this.chassisGroup.add(skirt);
+      this.proceduralGroup.add(skirt);
     }
 
     // 4. Sculpted Rear Haunches, Kamm-Tail & Engine Deck (zone: 'rear')
@@ -437,7 +753,7 @@ export class CarVisual {
       this.bodyMat,
       true
     );
-    this.chassisGroup.add(rearDeck, rearBumper);
+    this.proceduralGroup.add(rearDeck, rearBumper);
     this.deformableMeshes.push(rearDeck, rearBumper);
 
     // Mid-engine transparent glass louvers & metallic intake runners
@@ -446,24 +762,24 @@ export class CarVisual {
       engCover.rotation.x = -Math.PI / 2 + 0.04;
       engCover.position.set(0, p.beltY + 0.045, p.cabinZ + 1.32);
       engCover.userData.skipSSAO = true;
-      this.chassisGroup.add(engCover);
+      this.proceduralGroup.add(engCover);
 
       const manifoldMat = new THREE.MeshStandardMaterial({ color: '#9aa4b2', metalness: 0.85, roughness: 0.25 });
       for (const sx of [-0.14, 0.14]) {
         const plenum = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.07, 0.65), manifoldMat);
         plenum.position.set(sx, p.beltY - 0.02, p.cabinZ + 1.32);
-        this.chassisGroup.add(plenum);
+        this.proceduralGroup.add(plenum);
       }
     }
 
     // 5-Strake Carbon Rear Diffuser
     const diffBase = new THREE.Mesh(new THREE.BoxGeometry(p.width * 0.78, 0.13, 0.28), this.carbonMat);
     diffBase.position.set(0, 0.22, 2.12);
-    this.chassisGroup.add(diffBase);
+    this.proceduralGroup.add(diffBase);
     for (let f = -2; f <= 2; f++) {
       const fin = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.16, 0.34), this.carbonMat);
       fin.position.set(f * 0.28, 0.22, 2.13);
-      this.chassisGroup.add(fin);
+      this.proceduralGroup.add(fin);
     }
 
     // 5. Smooth Teardrop Cabin Greenhouse (Roof + Curved Glass + Slim Pillars)
@@ -571,7 +887,7 @@ export class CarVisual {
     this.crackMesh.rotation.x = 0.82;
     this.crackMesh.userData.skipSSAO = true;
     this.crackMesh.visible = false;
-    this.roofGroup.add(this.crackMesh);
+    this.chassisGroup.add(this.crackMesh);
 
     // Dual Windshield Wipers
     if (!this.isGhost) {
@@ -595,7 +911,7 @@ export class CarVisual {
     rearGlass.userData.skipSSAO = true;
     this.roofGroup.add(rearGlass);
 
-    this.chassisGroup.add(this.roofGroup);
+    this.proceduralGroup.add(this.roofGroup);
 
     // 6. Sculpted Adjustable Carbon Rear Wing (tilts live with tuning.aeroRear!)
     this.rearWingGroup = new THREE.Group();
@@ -630,7 +946,7 @@ export class CarVisual {
       this.rearWingGroup.add(ep);
     }
     this.rearWingGroup.add(this.wingBlade);
-    this.chassisGroup.add(this.rearWingGroup);
+    this.proceduralGroup.add(this.rearWingGroup);
   }
 
   _buildCockpit() {
@@ -641,9 +957,9 @@ export class CarVisual {
     // Carbon Dashboard Binnacle
     const dash = new THREE.Mesh(new THREE.BoxGeometry(p.roofW * 1.05, 0.26, 0.46), this.carbonMat);
     dash.position.set(0, p.cowlY - 0.04, p.cabinZ - 0.56);
-    this.chassisGroup.add(dash);
+    this.proceduralGroup.add(dash);
 
-    // Digital Telemetry OLED Cluster
+    // Digital Telemetry OLED Cluster (kept accessible in cockpitHudGroup)
     const dashScreen = new THREE.Mesh(
       new THREE.PlaneGeometry(0.30, 0.15),
       new THREE.MeshStandardMaterial({
@@ -657,7 +973,7 @@ export class CarVisual {
     );
     dashScreen.position.set(-0.28, p.cowlY + 0.09, p.cabinZ - 0.32);
     dashScreen.rotation.x = -0.22;
-    this.chassisGroup.add(dashScreen);
+    this.cockpitHudGroup.add(dashScreen);
 
     // Alcantara Flat-Bottom Motorsport Steering Wheel + Red 12-o'clock Band
     this.steeringWheelGroup = new THREE.Group();
@@ -674,13 +990,13 @@ export class CarVisual {
     topMarker.position.set(0, 0.145, 0);
     const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.028, 0.016), this.carbonMat);
     this.steeringWheelGroup.add(wheelRim, hub, topMarker, spoke);
-    this.chassisGroup.add(this.steeringWheelGroup);
+    this.proceduralGroup.add(this.steeringWheelGroup);
 
     // Bucket Racing Seat
     const seatBack = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.68, 0.1), this.trimMat);
     seatBack.position.set(-0.28, p.cowlY + 0.06, p.cabinZ + 0.36);
     seatBack.rotation.x = 0.18;
-    this.chassisGroup.add(seatBack);
+    this.proceduralGroup.add(seatBack);
 
     // Working Center Rearview Mirror + Aerodynamic Wing Mirrors
     const mirrorMat = this.mirrorTexture
@@ -699,20 +1015,20 @@ export class CarVisual {
     const centerGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.23, 0.058), mirrorMat);
     centerGlass.position.set(0, 0, 0.022);
     centerHousing.add(centerGlass);
-    this.chassisGroup.add(centerHousing);
+    this.cockpitHudGroup.add(centerHousing);
 
     for (const sx of [-1, 1]) {
       const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.028, 0.05), this.carbonMat);
       stalk.position.set(sx * (p.width * 0.48), p.beltY + 0.03, p.cabinZ - 0.46);
       stalk.rotation.z = sx * 0.25;
-      this.chassisGroup.add(stalk);
+      this.proceduralGroup.add(stalk);
 
       const wingH = new THREE.Mesh(new THREE.BoxGeometry(0.17, 0.085, 0.11), this.bodyMat);
       wingH.position.set(sx * (p.width * 0.54), p.beltY + 0.06, p.cabinZ - 0.44);
       const wingGlass = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.068), mirrorMat);
       wingGlass.position.set(0, 0, 0.057);
       wingH.add(wingGlass);
-      this.chassisGroup.add(wingH);
+      this.proceduralGroup.add(wingH);
     }
   }
 
@@ -811,7 +1127,7 @@ export class CarVisual {
         steerGroup.add(caliper);
       }
 
-      this.chassisGroup.add(steerGroup);
+      this.proceduralGroup.add(steerGroup);
       this.wheels.push({ steerGroup, spinGroup, spokeHolder, radius: r });
       this.wheelSpinMeshes.push(spinGroup);
       if (c.front) this.frontWheelSteerGroups.push(steerGroup);
@@ -903,7 +1219,7 @@ export class CarVisual {
       drl.position.set(sx * (p.width * 0.34), p.noseY + 0.14, -2.14);
       drl.rotation.y = sx * -0.26;
       drl.rotation.z = sx * 0.12;
-      this.chassisGroup.add(drl);
+      this.proceduralGroup.add(drl);
     }
 
     // Wrap-Around Full-Width OLED Taillight Blades (HDR Emissive)
@@ -918,7 +1234,7 @@ export class CarVisual {
       const tl = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.06, 0.08), tm);
       tl.position.set(sx * (p.width * 0.30), p.beltY - 0.14, 2.18);
       tl.rotation.y = sx * 0.12;
-      this.chassisGroup.add(tl);
+      this.proceduralGroup.add(tl);
     }
 
     // Center Rain / Brake Strip
@@ -931,7 +1247,7 @@ export class CarVisual {
     this.tailLightMats.push(centerBarMat);
     const centerBar = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.028, 0.06), centerBarMat);
     centerBar.position.set(0, p.beltY - 0.14, 2.21);
-    this.chassisGroup.add(centerBar);
+    this.proceduralGroup.add(centerBar);
 
     // Quad Titanium Exhaust Pipes + Flame Cones
     const pipeGeo = new THREE.CylinderGeometry(0.048, 0.048, 0.18, 12);
@@ -944,14 +1260,14 @@ export class CarVisual {
     for (const ox of offsets) {
       const pipe = new THREE.Mesh(pipeGeo, this.chromeMat);
       pipe.position.set(ox, 0.24, 2.22);
-      this.chassisGroup.add(pipe);
+      this.proceduralGroup.add(pipe);
     }
     for (const fx of [offsets[0], offsets[3]]) {
       const flame = new THREE.Mesh(flameGeo, flameMat);
       flame.position.set(fx, 0.24, 2.42);
       flame.visible = false;
       flame.userData.skipSSAO = true;
-      this.chassisGroup.add(flame);
+      this.flameGroup.add(flame);
       this.exhaustFlames.push(flame);
     }
   }
@@ -987,6 +1303,46 @@ export class CarVisual {
     const aeroR = custom.tuning?.aeroRear ?? 55;
     if (this.wingBlade) {
       this.wingBlade.rotation.x = -(0.04 + (aeroR / 100) * 0.22);
+    }
+
+    if (this.glbLoaded && this.glbBindings) {
+      const b = this.glbBindings;
+      const customColor = (custom.primaryColor || this.carDef.defaultColor || '#c81d25').toLowerCase();
+      const defaultColor = (this.carDef.defaultColor || '').toLowerCase();
+      for (const pm of b.primaryPaintMats) {
+        if ('roughness' in pm) pm.roughness = finish.roughness;
+        if ('metalness' in pm) pm.metalness = b.isMultiPart ? Math.max(0.15, finish.metalness) : Math.min(0.85, finish.metalness + 0.15);
+        if ('clearcoat' in pm) pm.clearcoat = finish.clearcoat;
+        if ('clearcoatRoughness' in pm) pm.clearcoatRoughness = Math.max(0.03, finish.clearcoatRoughness * 0.7);
+        if ('iridescence' in pm) pm.iridescence = finish.iridescence || 0;
+        if (b.isMultiPart) {
+          pm.color.set(custom.primaryColor || this.carDef.defaultColor);
+          if (finish.carbonWeave) {
+            pm.normalMap = carbonPBR.normalMap;
+            pm.normalScale?.set(0.55, 0.55);
+          } else if (finish.flakeStrength) {
+            pm.normalMap = getMetallicFlakeNormalTex();
+            pm.normalScale?.set(finish.flakeStrength * 0.65, finish.flakeStrength * 0.65);
+          } else {
+            pm.normalMap = b.origNormalMaps.get(pm) || null;
+          }
+        } else {
+          if (finish.carbonWeave) {
+            pm.color.set('#30353e');
+          } else if (customColor && defaultColor && customColor !== defaultColor) {
+            pm.color.set('#ffffff').lerp(new THREE.Color(custom.primaryColor), 0.72);
+          } else {
+            pm.color.set('#ffffff');
+          }
+        }
+        pm.needsUpdate = true;
+      }
+      for (const am of b.accentPaintMats) {
+        am.color?.set(custom.accentColor || this.carDef.accentColor || '#ffffff');
+      }
+      for (const rm of b.rimMats) {
+        rm.color?.set(custom.wheelColor || '#2a2f38');
+      }
     }
 
     this._rebuildWheelSpokes(custom.wheelStyle || 'five-spoke');
@@ -1156,7 +1512,11 @@ export class CarVisual {
     }
 
     for (const arm of this.wiperArms) {
-      arm.rotation.z = wiperAngle;
+      arm.rotation.z = arm.userData.glbWiper ? wiperAngle * 0.25 : wiperAngle;
+    }
+
+    if (this.cockpitHudGroup) {
+      this.cockpitHudGroup.visible = !this.glbLoaded || !!cockpitView;
     }
 
     if (cockpitView) {
@@ -1169,7 +1529,20 @@ export class CarVisual {
     this.bodyTexture.dispose();
     this.dashTexture.dispose();
     this.root.traverse((obj) => {
-      if (obj.geometry) obj.geometry.dispose();
+      if (obj.geometry) {
+        let inGlb = false;
+        let p = obj;
+        while (p) {
+          if (p === this.glbGroup) {
+            inGlb = true;
+            break;
+          }
+          p = p.parent;
+        }
+        if (!inGlb || obj.userData?.clonedGeometry) {
+          obj.geometry.dispose();
+        }
+      }
       if (obj.material) {
         if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
         else obj.material.dispose();

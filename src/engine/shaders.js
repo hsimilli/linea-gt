@@ -100,8 +100,8 @@ export function createWaterShaderMaterial(options = {}) {
 /**
  * Injects wind-swept vertex sway onto instanced tree foliage MeshStandardMaterials.
  */
-export function applyWindFoliageShader(material, windUniforms) {
-  material.customProgramCacheKey = () => 'linea-wind-foliage-v1';
+export function applyWindFoliageShader(material, windUniforms, rootAnchored = false) {
+  material.customProgramCacheKey = () => (rootAnchored ? 'linea-wind-foliage-root-v1' : 'linea-wind-foliage-v1');
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, windUniforms);
     shader.vertexShader = shader.vertexShader
@@ -120,7 +120,9 @@ export function applyWindFoliageShader(material, windUniforms) {
         #else
           vec3 wRoot = vec3(0.0);
         #endif
-        float canopyH = clamp((position.y + 1.8) * 0.30, 0.0, 1.35);
+        float canopyH = ${rootAnchored
+          ? 'smoothstep(1.8, 9.5, position.y) * 1.35'
+          : 'clamp((position.y + 1.8) * 0.30, 0.0, 1.35)'};
         float gust = sin(uTime * 1.9 + wRoot.x * 0.14 + wRoot.z * 0.11)
                    + 0.45 * cos(uTime * 3.1 + wRoot.x * 0.35 - wRoot.z * 0.27);
         float flutter = sin(uTime * 5.2 + position.x * 3.2 + position.z * 2.6) * 0.05;

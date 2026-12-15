@@ -226,11 +226,11 @@ export class RaceController {
       );
       wall.position.y = 7.5;
 
-      // Overhead Linear LED Softbox Light Strips (create crisp automotive clearcoat specular ribbons + HDR bloom!)
+      // Overhead Linear LED Softbox Light Strips (create crisp automotive clearcoat specular ribbons)
       const softboxMat = new THREE.MeshStandardMaterial({
         color: '#ffffff',
         emissive: new THREE.Color('#eef6ff'),
-        emissiveIntensity: 3.6,
+        emissiveIntensity: 1.25,
         roughness: 0.1,
         toneMapped: false
       });
@@ -242,7 +242,7 @@ export class RaceController {
       }
 
       // Studio Accent Rim & Key Lights
-      const keySpot = new THREE.SpotLight('#fff6eb', 40, 32, 0.72, 0.55, 1.0);
+      const keySpot = new THREE.SpotLight('#fff6eb', 18, 32, 0.72, 0.55, 1.0);
       keySpot.position.set(5.5, 7.5, 5.5);
       keySpot.castShadow = true;
       const coolFill = new THREE.PointLight('#4da6ff', 15, 24);
@@ -269,9 +269,7 @@ export class RaceController {
     }
     const car = getCarById(carId);
     const custom = this.storage.getCustomization(car.id);
-    this.showroomCarVisual = new CarVisual(car, custom, {
-      envMap: this.env.cubeRenderTarget.texture
-    });
+    this.showroomCarVisual = new CarVisual(car, custom);
     this.showroomCarVisual.root.position.set(0, 0, 0);
     this.scene.add(this.showroomCarVisual.root);
 
@@ -488,7 +486,6 @@ export class RaceController {
     // Build 3D CarVisuals
     for (const st of this.carStates) {
       const vis = new CarVisual(st.spec, st.customization, {
-        envMap: this.env.cubeRenderTarget.texture,
         mirrorTexture: st.playerIndex === 0 ? this.env.mirrorTarget.texture : null,
         windshieldDropTex: st.playerIndex === 0 ? this.env.windshieldTex : null
       });
@@ -733,9 +730,9 @@ export class RaceController {
     this.env.atmoUniforms.uCameraPos.value.copy(this.camera.position);
 
     this.postProcess.render(this.scene, this.camera, dt, {
-      exposure: 1.04,
-      bloomStrength: 0.24,
-      bloomThreshold: 2.15,
+      exposure: 0.92,
+      bloomStrength: 0.11,
+      bloomThreshold: 2.65,
       gradingId: 0,
       grain: 0.008,
       quality: settings.graphicsQuality || 'high'

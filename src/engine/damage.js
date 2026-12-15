@@ -52,7 +52,7 @@ export class DamageSystem {
 
     for (const mesh of carVisual.deformableMeshes) {
       const mZone = mesh.userData.zone;
-      const matches = (mZone === zone) || (zone === 'front' && mZone === 'hood') || (zone === 'left' && mZone === 'hood');
+      const matches = (mZone === 'all') || (mZone === zone) || (zone === 'front' && mZone === 'hood') || (zone === 'left' && mZone === 'hood');
       if (!matches) continue;
 
       const posAttr = mesh.geometry.attributes.position;
