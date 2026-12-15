@@ -2,10 +2,15 @@ import * as THREE from 'three';
 import { PAINT_FINISHES } from '../data/cars.js';
 import {
   getCarbonPBR,
+  getTireRubberPBR,
   getMetallicFlakeNormalTex,
   getBrakeRotorTex,
   getContactShadowTex
 } from './textures.js';
+import {
+  createGhostHologramMaterial,
+  createExhaustFlameMaterial
+} from './shaders.js';
 
 function smoothstep(a, b, x) {
   const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
@@ -16,7 +21,7 @@ function smoothstep(a, b, x) {
  * Generates a smoothly curved, beveled 3D automotive body panel mesh from a parametric surface function.
  * Each vertex carries car-space planar UVs so liveries and damage scratches map cleanly without distortion.
  */
-function buildSculptedPanel(uSegs, vSegs, pointFn, zone, material) {
+function buildSculptedPanel(uSegs, vSegs, pointFn, zone, material, flipWinding = false) {
   const cols = uSegs + 1;
   const rows = vSegs + 1;
   const count = cols * rows;
@@ -45,7 +50,11 @@ function buildSculptedPanel(uSegs, vSegs, pointFn, zone, material) {
       const b = a + 1;
       const c = a + cols;
       const d = c + 1;
-      indices.push(a, c, b, b, c, d);
+      if (flipWinding) {
+        indices.push(a, b, c, b, d, c);
+      } else {
+        indices.push(a, c, b, b, c, d);
+      }
     }
   }
 
@@ -97,6 +106,8 @@ export class CarVisual {
     this.mirrorTexture = options.mirrorTexture || null;
     this.windshieldDropTex = options.windshieldDropTex || null;
     this.envMap = options.envMap || null;
+    this._disposed = false;
+    this.shaderUniforms = { uTime: { value: 0 } };
 
     this.root = new THREE.Group();
     this.chassisGroup = new THREE.Group();
@@ -131,7 +142,7 @@ export class CarVisual {
     this.bodyCtx = this.bodyCanvas.getContext('2d');
     this.bodyTexture = new THREE.CanvasTexture(this.bodyCanvas);
     this.bodyTexture.colorSpace = THREE.SRGBColorSpace;
-    this.bodyTexture.anisotropy = 4;
+    this.bodyTexture.anisotropy = 8;
 
     // Digital OLED dashboard canvas for Cockpit View
     this.dashCanvas = document.createElement('canvas');
@@ -153,17 +164,18 @@ export class CarVisual {
 
   _buildMaterials() {
     if (this.isGhost) {
-      this.bodyMat = new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.34 });
-      this.trimMat = new THREE.MeshBasicMaterial({ color: '#7dd3fc', transparent: true, opacity: 0.25 });
+      this.bodyMat = createGhostHologramMaterial(this.shaderUniforms, '#38bdf8');
+      this.trimMat = createGhostHologramMaterial(this.shaderUniforms, '#7dd3fc');
       this.carbonMat = this.trimMat;
-      this.glassMat = new THREE.MeshBasicMaterial({ color: '#bae6fd', transparent: true, opacity: 0.22, side: THREE.DoubleSide });
-      this.tireMat = new THREE.MeshBasicMaterial({ color: '#0ea5e9', transparent: true, opacity: 0.25 });
-      this.rimMat = new THREE.MeshBasicMaterial({ color: '#e0f2fe', transparent: true, opacity: 0.3 });
+      this.glassMat = createGhostHologramMaterial(this.shaderUniforms, '#bae6fd');
+      this.tireMat = createGhostHologramMaterial(this.shaderUniforms, '#0ea5e9');
+      this.rimMat = createGhostHologramMaterial(this.shaderUniforms, '#e0f2fe');
       this.chromeMat = this.rimMat;
       return;
     }
 
     const carbonPBR = getCarbonPBR();
+    const tirePBR = getTireRubberPBR();
 
     this.bodyMat = new THREE.MeshPhysicalMaterial({
       map: this.bodyTexture,
@@ -173,7 +185,8 @@ export class CarVisual {
       clearcoatRoughness: 0.04,
       iridescence: 0.0,
       envMap: this.envMap,
-      envMapIntensity: 0.72
+      envMapIntensity: 0.82,
+      side: THREE.DoubleSide
     });
 
     this.trimMat = new THREE.MeshStandardMaterial({
@@ -185,13 +198,14 @@ export class CarVisual {
     this.carbonMat = new THREE.MeshPhysicalMaterial({
       map: carbonPBR.map,
       normalMap: carbonPBR.normalMap,
-      normalScale: new THREE.Vector2(0.5, 0.5),
-      roughness: 0.28,
-      metalness: 0.22,
+      roughnessMap: carbonPBR.roughnessMap,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughness: 0.34,
+      metalness: 0.24,
       clearcoat: 0.9,
       clearcoatRoughness: 0.08,
       envMap: this.envMap,
-      envMapIntensity: 0.68
+      envMapIntensity: 0.72
     });
 
     this.glassMat = new THREE.MeshPhysicalMaterial({
@@ -208,34 +222,40 @@ export class CarVisual {
     });
 
     this.tireMat = new THREE.MeshStandardMaterial({
-      color: '#17191d',
-      roughness: 0.86,
+      map: tirePBR.map,
+      normalMap: tirePBR.normalMap,
+      roughnessMap: tirePBR.roughnessMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.92,
       metalness: 0.04
     });
 
     this.rimMat = new THREE.MeshPhysicalMaterial({
       color: '#343a44',
-      roughness: 0.18,
-      metalness: 0.92,
-      clearcoat: 0.7,
+      roughness: 0.22,
+      metalness: 0.88,
+      clearcoat: 0.55,
       envMap: this.envMap,
-      envMapIntensity: 1.65
+      envMapIntensity: 0.95
     });
 
     this.chromeMat = new THREE.MeshStandardMaterial({
-      color: '#d8dee8',
-      roughness: 0.14,
-      metalness: 0.96,
+      color: '#cdd4df',
+      roughness: 0.18,
+      metalness: 0.92,
       envMap: this.envMap,
-      envMapIntensity: 1.6
+      envMapIntensity: 0.95
     });
   }
 
   _buildContactShadow() {
     if (this.isGhost) return;
     const shadowTex = getContactShadowTex();
-    const mat = new THREE.MeshBasicMaterial({
+    const mat = new THREE.MeshStandardMaterial({
       map: shadowTex,
+      color: '#000000',
+      roughness: 1.0,
+      metalness: 0.0,
       transparent: true,
       opacity: 0.88,
       depthWrite: false,
@@ -245,6 +265,7 @@ export class CarVisual {
     const plane = new THREE.Mesh(new THREE.PlaneGeometry(2.55, 4.9), mat);
     plane.rotation.x = -Math.PI / 2;
     plane.position.set(0, 0.025, 0);
+    plane.userData.skipSSAO = true;
     this.root.add(plane);
   }
 
@@ -373,7 +394,8 @@ export class CarVisual {
           return { x, y, z };
         },
         sideSign < 0 ? 'left' : 'right',
-        this.bodyMat
+        this.bodyMat,
+        sideSign < 0
       );
       this.chassisGroup.add(flank);
       this.deformableMeshes.push(flank);
@@ -412,7 +434,8 @@ export class CarVisual {
         return { x, y, z: zBase - tv * 0.06 };
       },
       'rear',
-      this.bodyMat
+      this.bodyMat,
+      true
     );
     this.chassisGroup.add(rearDeck, rearBumper);
     this.deformableMeshes.push(rearDeck, rearBumper);
@@ -422,6 +445,7 @@ export class CarVisual {
       const engCover = new THREE.Mesh(new THREE.PlaneGeometry(0.76, 0.92), this.glassMat);
       engCover.rotation.x = -Math.PI / 2 + 0.04;
       engCover.position.set(0, p.beltY + 0.045, p.cabinZ + 1.32);
+      engCover.userData.skipSSAO = true;
       this.chassisGroup.add(engCover);
 
       const manifoldMat = new THREE.MeshStandardMaterial({ color: '#9aa4b2', metalness: 0.85, roughness: 0.25 });
@@ -498,6 +522,7 @@ export class CarVisual {
       sideGlass.position.set(sx * (hw * 0.80), p.beltY + cabinH * 0.46, p.cabinZ + 0.16);
       sideGlass.rotation.y = sx * Math.PI / 2;
       sideGlass.rotation.x = sx * -0.26;
+      sideGlass.userData.skipSSAO = true;
       this.roofGroup.add(sideGlass);
     }
 
@@ -528,13 +553,24 @@ export class CarVisual {
       windshieldMat
     );
     this.windshieldMesh.userData.deformable = false;
+    this.windshieldMesh.userData.skipSSAO = true;
     this.roofGroup.add(this.windshieldMesh);
 
     // Windshield Crack Overlay (heavy front impact)
-    this.crackMat = new THREE.MeshBasicMaterial({ color: '#e2e8f0', transparent: true, opacity: 0.0, wireframe: true });
+    this.crackMat = new THREE.MeshStandardMaterial({
+      color: '#e2e8f0',
+      emissive: '#cbd5e1',
+      emissiveIntensity: 0.35,
+      roughness: 0.25,
+      transparent: true,
+      opacity: 0.0,
+      wireframe: true
+    });
     this.crackMesh = new THREE.Mesh(new THREE.PlaneGeometry(roofW * 0.9, 0.72, 5, 4), this.crackMat);
     this.crackMesh.position.set(0, p.cowlY + cabinH * 0.5, p.cabinZ - 0.54);
     this.crackMesh.rotation.x = 0.82;
+    this.crackMesh.userData.skipSSAO = true;
+    this.crackMesh.visible = false;
     this.roofGroup.add(this.crackMesh);
 
     // Dual Windshield Wipers
@@ -556,6 +592,7 @@ export class CarVisual {
     const rearGlass = new THREE.Mesh(new THREE.PlaneGeometry(roofW * 0.92, 0.78), this.glassMat);
     rearGlass.position.set(0, p.beltY + cabinH * 0.54, p.cabinZ + 0.86);
     rearGlass.rotation.x = -0.88;
+    rearGlass.userData.skipSSAO = true;
     this.roofGroup.add(rearGlass);
 
     this.chassisGroup.add(this.roofGroup);
@@ -609,7 +646,14 @@ export class CarVisual {
     // Digital Telemetry OLED Cluster
     const dashScreen = new THREE.Mesh(
       new THREE.PlaneGeometry(0.30, 0.15),
-      new THREE.MeshBasicMaterial({ map: this.dashTexture })
+      new THREE.MeshStandardMaterial({
+        map: this.dashTexture,
+        emissive: '#ffffff',
+        emissiveMap: this.dashTexture,
+        emissiveIntensity: 1.15,
+        roughness: 0.22,
+        metalness: 0.08
+      })
     );
     dashScreen.position.set(-0.28, p.cowlY + 0.09, p.cabinZ - 0.32);
     dashScreen.rotation.x = -0.22;
@@ -625,7 +669,7 @@ export class CarVisual {
     hub.rotation.x = Math.PI / 2;
     const topMarker = new THREE.Mesh(
       new THREE.BoxGeometry(0.024, 0.038, 0.042),
-      new THREE.MeshBasicMaterial({ color: '#e11d2a' })
+      new THREE.MeshStandardMaterial({ color: '#e11d2a', roughness: 0.42, metalness: 0.1 })
     );
     topMarker.position.set(0, 0.145, 0);
     const spoke = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.028, 0.016), this.carbonMat);
@@ -640,7 +684,14 @@ export class CarVisual {
 
     // Working Center Rearview Mirror + Aerodynamic Wing Mirrors
     const mirrorMat = this.mirrorTexture
-      ? new THREE.MeshBasicMaterial({ map: this.mirrorTexture })
+      ? new THREE.MeshStandardMaterial({
+          map: this.mirrorTexture,
+          emissive: '#ffffff',
+          emissiveMap: this.mirrorTexture,
+          emissiveIntensity: 0.95,
+          roughness: 0.04,
+          metalness: 0.85
+        })
       : new THREE.MeshStandardMaterial({ color: '#94a3b8', metalness: 0.96, roughness: 0.04 });
 
     const centerHousing = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.072, 0.04), this.trimMat);
@@ -718,7 +769,13 @@ export class CarVisual {
 
       // Colored tire compound sidewall stripe
       if (!this.isGhost) {
-        const ringMat = new THREE.MeshBasicMaterial({ color: '#f59e0b' });
+        const ringMat = new THREE.MeshStandardMaterial({
+          color: '#f59e0b',
+          emissive: new THREE.Color('#f59e0b'),
+          emissiveIntensity: 0.22,
+          roughness: 0.52,
+          metalness: 0.08
+        });
         this.compoundRingMats.push(ringMat);
         const ring = new THREE.Mesh(ringGeo, ringMat);
         ring.position.x = Math.sign(c.x) * (wHalf * 0.93);
@@ -765,6 +822,7 @@ export class CarVisual {
     if (!colorHex) return;
     for (const rm of this.compoundRingMats) {
       rm.color.set(colorHex);
+      if (rm.emissive) rm.emissive.set(colorHex);
     }
   }
 
@@ -880,7 +938,7 @@ export class CarVisual {
     pipeGeo.rotateX(Math.PI / 2);
     const flameGeo = new THREE.ConeGeometry(0.055, 0.38, 10);
     flameGeo.rotateX(Math.PI / 2);
-    const flameMat = new THREE.MeshBasicMaterial({ color: '#ff9022', transparent: true, opacity: 0.9, toneMapped: false });
+    const flameMat = createExhaustFlameMaterial(this.shaderUniforms);
 
     const offsets = p.midEngine ? [-0.14, -0.05, 0.05, 0.14] : [-0.46, -0.35, 0.35, 0.46];
     for (const ox of offsets) {
@@ -892,6 +950,7 @@ export class CarVisual {
       const flame = new THREE.Mesh(flameGeo, flameMat);
       flame.position.set(fx, 0.24, 2.42);
       flame.visible = false;
+      flame.userData.skipSSAO = true;
       this.chassisGroup.add(flame);
       this.exhaustFlames.push(flame);
     }
@@ -945,9 +1004,20 @@ export class CarVisual {
 
     if (finish.carbonWeave) {
       const carbonPBR = getCarbonPBR();
-      const pat = ctx.createPattern(carbonPBR.map.image, 'repeat');
-      ctx.fillStyle = pat || '#161920';
-      ctx.fillRect(0, 0, W, H);
+      const img = carbonPBR.map?.image;
+      if (img && img.complete && img.naturalWidth > 0) {
+        const pat = ctx.createPattern(img, 'repeat');
+        ctx.fillStyle = pat || '#161920';
+        ctx.fillRect(0, 0, W, H);
+      } else {
+        ctx.fillStyle = '#161920';
+        ctx.fillRect(0, 0, W, H);
+        carbonPBR.ready?.then(() => {
+          if (!this._disposed && this.customization?.paintFinish === 'carbon') {
+            this._redrawLivery(this.customization, finish);
+          }
+        });
+      }
     } else {
       ctx.fillStyle = primary;
       ctx.fillRect(0, 0, W, H);
@@ -1059,6 +1129,9 @@ export class CarVisual {
   }) {
     this.chassisGroup.rotation.x = pitch;
     this.chassisGroup.rotation.z = roll;
+    if (this.shaderUniforms?.uTime) {
+      this.shaderUniforms.uTime.value += 0.016;
+    }
 
     for (const fg of this.frontWheelSteerGroups) {
       fg.rotation.y = steer * 0.48;
@@ -1092,6 +1165,7 @@ export class CarVisual {
   }
 
   dispose() {
+    this._disposed = true;
     this.bodyTexture.dispose();
     this.dashTexture.dispose();
     this.root.traverse((obj) => {

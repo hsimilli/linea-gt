@@ -3,10 +3,18 @@ import {
   getAsphaltPBR,
   getCurbPBR,
   getTerrainPBR,
+  getConcreteWallPBR,
+  getRockCliffPBR,
+  getFoliageCanopyPBR,
   getBuildingFacadePBR,
   getSponsorBoardTex,
   getGrandstandCrowdTex
 } from './textures.js';
+import {
+  createWaterShaderMaterial,
+  applyWindFoliageShader,
+  createRacingLineEnergyMaterial
+} from './shaders.js';
 
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
@@ -331,18 +339,18 @@ function buildSculptedTerrain(circuitDef, spline, disposables) {
 
   const biome = circuitDef.biome;
   const cLow = new THREE.Color(
-    biome === 'desert' ? '#9c4c2a' :
-    biome === 'snow' ? '#dce7f3' :
-    biome === 'coastal' ? '#6a7a52' :
-    biome === 'city' || biome === 'bay' ? '#2c313b' :
-    '#344b2c'
+    biome === 'desert' ? '#c89b80' :
+    biome === 'snow' ? '#b8cce4' :
+    biome === 'coastal' ? '#9eb592' :
+    biome === 'city' || biome === 'bay' ? '#8c96a4' :
+    '#9eb592'
   );
   const cHigh = new THREE.Color(
-    biome === 'desert' ? '#d47442' :
-    biome === 'snow' ? '#f4f8ff' :
-    biome === 'mountain' ? '#b8c4d0' :
-    biome === 'coastal' ? '#b6a586' :
-    '#525c4e'
+    biome === 'desert' ? '#e8c0a0' :
+    biome === 'snow' ? '#dde6f0' :
+    biome === 'mountain' ? '#cdd8c8' :
+    biome === 'coastal' ? '#d8d0b8' :
+    '#cdd8c8'
   );
   const tmpC = new THREE.Color();
 
@@ -414,7 +422,8 @@ function buildSculptedTerrain(circuitDef, spline, disposables) {
   const mat = new THREE.MeshStandardMaterial({
     map: tPBR.map,
     normalMap: tPBR.normalMap,
-    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: tPBR.roughnessMap,
+    normalScale: new THREE.Vector2(1.05, 1.05),
     vertexColors: true,
     roughness: 0.92,
     metalness: 0.02
@@ -430,6 +439,12 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   root.name = `circuit-${circuitDef.id}`;
   const disposables = [];
   const asphaltPBR = getAsphaltPBR(circuitDef.trackColor);
+  const windUniforms = {
+    uTime: { value: 0 },
+    uWindStrength: { value: (weatherPreset.rainIntensity || 0) > 0.3 ? 1.55 : 0.9 },
+    uWindDir: { value: new THREE.Vector2(0.84, 0.54).normalize() }
+  };
+  const racingLineUniforms = { uTime: { value: 0 } };
 
   // Snow deformation texture (1024 along s, 128 across track width)
   const snowCanvas = document.createElement('canvas');
@@ -462,19 +477,21 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     (f) => -f.width * 0.5,
     (f) => f.width * 0.5,
     0,
-    1,
-    spline.totalLength / 10,
+    2,
+    spline.totalLength / 8,
     true
   );
   disposables.push(roadGeo);
 
   const roadMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#7a808a'),
     map: asphaltPBR.map,
     normalMap: asphaltPBR.normalMap,
-    normalScale: new THREE.Vector2(0.75, 0.75),
+    normalScale: new THREE.Vector2(1.15, 1.15),
     roughnessMap: asphaltPBR.roughnessMap,
-    roughness: 0.78,
-    metalness: 0.08,
+    roughness: 0.85,
+    metalness: 0.06,
+    envMapIntensity: 0.55,
     side: THREE.DoubleSide
   });
 
@@ -527,6 +544,12 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
       .replace(
         '#include <map_fragment>',
         `#include <map_fragment>
+        // Painted white FIA track edge sidelines & subtle dual tire racing groove
+        float edgeLine = smoothstep(0.022, 0.013, vRoadUv.y) + smoothstep(0.978, 0.987, vRoadUv.y);
+        float groove = exp(-pow((abs(vRoadUv.y - 0.5) - 0.19) * 9.0, 2.0));
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * 0.72, groove * 0.42);
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.88, 0.90, 0.94), clamp(edgeLine, 0.0, 0.85));
+
         float puddleNoise = roadNoise(vTrackWorldPos.xz * 0.085);
         float puddleMask = smoothstep(0.42, 0.74, puddleNoise) * uPuddleStrength * uWetness;
         float wetDarken = mix(1.0, 0.56, clamp(uWetness * 0.85 + puddleMask * 0.4, 0.0, 1.0));
@@ -561,7 +584,12 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
           vec3 viewDirW = normalize(cameraPosition - vTrackWorldPos);
           float fresnel = pow(1.0 - clamp(abs(viewDirW.y), 0.0, 1.0), 2.5);
           float shimmer = roadNoise(vTrackWorldPos.xz * 0.55 + vec2(uTime * 0.6, -uTime * 0.4));
-          totalEmissiveRadiance += uSkyHorizon * (pMaskE * 0.14 * fresnel + pMaskE * shimmer * 0.03);
+          // Animated raindrop ripple rings on wet puddles
+          vec2 dropCell = fract(vTrackWorldPos.xz * 0.65) - 0.5;
+          float dropT = fract(uTime * 1.8 + roadHash(floor(vTrackWorldPos.xz * 0.65)));
+          float ringDist = abs(length(dropCell) - dropT * 0.45);
+          float dropRing = smoothstep(0.05, 0.0, ringDist) * (1.0 - dropT) * step(0.35, uWetness);
+          totalEmissiveRadiance += uSkyHorizon * (pMaskE * 0.16 * fresnel + pMaskE * (shimmer * 0.03 + dropRing * 0.09));
 
           for (int li = 0; li < 6; li++) {
             vec3 lPos = uCarLights[li];
@@ -569,7 +597,7 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
             float dist2 = dot(diffL, diffL);
             if (dist2 < 320.0) {
               float falloff = exp(-dist2 * 0.032) * (0.25 + 0.75 * pMaskE) * uWetness;
-              totalEmissiveRadiance += uCarLightColors[li] * falloff * (0.32 + 0.45 * fresnel);
+              totalEmissiveRadiance += uCarLightColors[li] * falloff * (0.35 + 0.48 * fresnel);
             }
           }
         }`
@@ -586,13 +614,14 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const curbMat = new THREE.MeshStandardMaterial({
     map: curbPBR.map,
     normalMap: curbPBR.normalMap,
-    normalScale: new THREE.Vector2(1.0, 1.0),
-    roughness: 0.62
+    roughnessMap: curbPBR.roughnessMap,
+    normalScale: new THREE.Vector2(1.2, 1.2),
+    roughness: 0.72
   });
   disposables.push(curbMat);
 
-  const curbLGeo = buildRibbonGeometry(spline, (f) => -f.width * 0.5 - 1.2, (f) => -f.width * 0.5, 0.035, 1, spline.totalLength / 3.5);
-  const curbRGeo = buildRibbonGeometry(spline, (f) => f.width * 0.5, (f) => f.width * 0.5 + 1.2, 0.035, 1, spline.totalLength / 3.5);
+  const curbLGeo = buildRibbonGeometry(spline, (f) => -f.width * 0.5 - 1.2, (f) => -f.width * 0.5, 0.035, 1, spline.totalLength / 4.0);
+  const curbRGeo = buildRibbonGeometry(spline, (f) => f.width * 0.5, (f) => f.width * 0.5 + 1.2, 0.035, 1, spline.totalLength / 4.0);
   disposables.push(curbLGeo, curbRGeo);
   const curbL = new THREE.Mesh(curbLGeo, curbMat);
   const curbR = new THREE.Mesh(curbRGeo, curbMat);
@@ -605,8 +634,9 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const apronMat = new THREE.MeshStandardMaterial({
     map: vergePBR.map,
     normalMap: vergePBR.normalMap,
-    normalScale: new THREE.Vector2(0.7, 0.7),
-    roughness: 0.94
+    roughnessMap: vergePBR.roughnessMap,
+    normalScale: new THREE.Vector2(0.9, 0.9),
+    roughness: 0.92
   });
   disposables.push(apronMat);
 
@@ -627,61 +657,51 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const terrain = buildSculptedTerrain(circuitDef, spline, disposables);
   root.add(terrain.mesh);
 
-  // Shimmering Ocean / Bay Water Shader for Coastal & Bay biomes
+  // Gerstner Wave Shimmering Ocean / Bay Water Shader for Coastal & Bay biomes
   let waterUniforms = null;
   if (circuitDef.biome === 'coastal' || circuitDef.biome === 'bay') {
-    waterUniforms = {
-      uTime: { value: 0 },
-      uWaterDeep: { value: new THREE.Color(circuitDef.biome === 'bay' ? '#07182c' : '#083a5c') },
-      uWaterShallow: { value: new THREE.Color(circuitDef.biome === 'bay' ? '#123859' : '#187ca0') },
-      uSkyColor: { value: new THREE.Color(weatherPreset.skyHorizon || '#a8cde8') }
-    };
-    const waterGeo = new THREE.PlaneGeometry(3400, 3400, 1, 1);
-    const waterMat = new THREE.ShaderMaterial({
-      uniforms: waterUniforms,
-      vertexShader: `
-        varying vec3 vWPos;
-        void main() {
-          vec4 wp = modelMatrix * vec4(position, 1.0);
-          vWPos = wp.xyz;
-          gl_Position = projectionMatrix * viewMatrix * wp;
-        }
-      `,
-      fragmentShader: `
-        uniform float uTime;
-        uniform vec3 uWaterDeep;
-        uniform vec3 uWaterShallow;
-        uniform vec3 uSkyColor;
-        varying vec3 vWPos;
-        void main() {
-          float w1 = sin(vWPos.x * 0.08 + uTime * 1.4) * cos(vWPos.z * 0.07 - uTime * 1.1);
-          float w2 = sin((vWPos.x + vWPos.z) * 0.16 - uTime * 2.1);
-          float crest = smoothstep(0.45, 0.98, (w1 + w2) * 0.5);
-          vec3 col = mix(uWaterDeep, uWaterShallow, 0.45 + 0.35 * w1);
-          vec3 vDir = normalize(cameraPosition - vWPos);
-          float fres = pow(1.0 - max(0.0, vDir.y), 3.0);
-          col = mix(col, uSkyColor, fres * 0.65);
-          col += vec3(0.85, 0.94, 1.0) * crest * 0.16;
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `
+    const elev = THREE.MathUtils.degToRad(weatherPreset.sunElev || 38);
+    const az = THREE.MathUtils.degToRad(weatherPreset.sunAzimuth || 40);
+    const sunDir = new THREE.Vector3(
+      Math.cos(elev) * Math.sin(az),
+      Math.sin(elev),
+      Math.cos(elev) * Math.cos(az)
+    ).normalize();
+    const { material: waterMat, uniforms } = createWaterShaderMaterial({
+      deepColor: circuitDef.biome === 'bay' ? '#061527' : '#063352',
+      shallowColor: circuitDef.biome === 'bay' ? '#103454' : '#16789c',
+      skyColor: weatherPreset.skyHorizon || '#a8cde8',
+      sunDir,
+      sunColor: weatherPreset.sunColor || '#fff2dc',
+      fogColor: weatherPreset.fogColor || '#98a6b4',
+      fogDensity: weatherPreset.fogDensity || 0.00055
     });
+    waterUniforms = uniforms;
+    const waterGeo = new THREE.PlaneGeometry(3400, 3400, 96, 96);
     const waterMesh = new THREE.Mesh(waterGeo, waterMat);
     waterMesh.rotation.x = -Math.PI / 2;
     waterMesh.position.set(terrain.cx, -1.8, terrain.cz);
+    waterMesh.userData.skipSSAO = true;
     disposables.push(waterGeo, waterMat);
     root.add(waterMesh);
   }
 
-  // Metallic Armco Guardrails + Steel Posts + FIA Sponsor Hoardings
+  // Concrete Barriers & FIA Sponsor Hoardings
+  const concretePBR = getConcreteWallPBR(1, 1);
   const wallMat = new THREE.MeshStandardMaterial({
-    color: circuitDef.biome === 'city' || circuitDef.biome === 'oval' ? '#cbd5e1' : '#9aa4b2',
-    roughness: 0.32,
-    metalness: 0.72
+    map: concretePBR.map,
+    normalMap: concretePBR.normalMap,
+    roughnessMap: concretePBR.roughnessMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    color: circuitDef.biome === 'city' || circuitDef.biome === 'oval' ? '#e2e8f0' : '#cfd6e0',
+    roughness: 0.78,
+    metalness: 0.16
   });
   const sponsorTex = getSponsorBoardTex();
   const sponsorMat = new THREE.MeshStandardMaterial({
     map: sponsorTex,
+    normalMap: concretePBR.normalMap,
+    normalScale: new THREE.Vector2(0.3, 0.3),
     roughness: 0.45,
     metalness: 0.15
   });
@@ -728,6 +748,7 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const pitSide = circuitDef.pitSide || 1;
   const pitStripCount = 46;
   const pitPos = [];
+  const pitUvs = [];
   const pitIdx = [];
   const span = (circuitDef.pitEndS < circuitDef.pitStartS)
     ? (1 - circuitDef.pitStartS + circuitDef.pitEndS)
@@ -740,6 +761,7 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     const p1 = f.pos.clone().addScaledVector(f.right, Math.min(inOff, outOff)).addScaledVector(f.up, 0.04);
     const p2 = f.pos.clone().addScaledVector(f.right, Math.max(inOff, outOff)).addScaledVector(f.up, 0.04);
     pitPos.push(p1.x, p1.y, p1.z, p2.x, p2.y, p2.z);
+    pitUvs.push(0, t * 8, 1, t * 8);
     if (i < pitStripCount) {
       const a = i * 2;
       pitIdx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3);
@@ -747,13 +769,15 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   }
   const pitGeo = new THREE.BufferGeometry();
   pitGeo.setAttribute('position', new THREE.Float32BufferAttribute(pitPos, 3));
+  pitGeo.setAttribute('uv', new THREE.Float32BufferAttribute(pitUvs, 2));
   pitGeo.setIndex(pitIdx);
   pitGeo.computeVertexNormals();
   const pitMat = new THREE.MeshStandardMaterial({
     map: asphaltPBR.map,
     normalMap: asphaltPBR.normalMap,
-    color: '#6b7280',
-    roughness: 0.65,
+    roughnessMap: asphaltPBR.roughnessMap,
+    color: '#c4cad4',
+    roughness: 0.72,
     side: THREE.DoubleSide
   });
   const pitMesh = new THREE.Mesh(pitGeo, pitMat);
@@ -765,7 +789,15 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const pitBoxFrame = spline.sampleAtS(circuitDef.pitStartS + span * 0.55);
   const pitBoxMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(4.4, 9.5),
-    new THREE.MeshBasicMaterial({ color: '#f59e0b', transparent: true, opacity: 0.6, side: THREE.DoubleSide })
+    new THREE.MeshStandardMaterial({
+      color: '#f59e0b',
+      emissive: new THREE.Color('#f59e0b'),
+      emissiveIntensity: 0.48,
+      roughness: 0.55,
+      transparent: true,
+      opacity: 0.72,
+      side: THREE.DoubleSide
+    })
   );
   pitBoxMesh.position.copy(pitBoxFrame.pos)
     .addScaledVector(pitBoxFrame.right, (pitBoxFrame.width * 0.5 + 6.2) * pitSide)
@@ -773,20 +805,28 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const pitQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, -1), pitBoxFrame.tangent);
   pitBoxMesh.quaternion.copy(pitQuat);
   pitBoxMesh.rotateX(-Math.PI / 2);
+  pitBoxMesh.userData.skipSSAO = true;
   disposables.push(pitBoxMesh.geometry, pitBoxMesh.material);
   root.add(pitBoxMesh);
 
   const pitComplex = new THREE.Group();
   pitComplex.position.copy(pitBoxFrame.pos).addScaledVector(pitBoxFrame.right, (pitBoxFrame.width * 0.5 + 15.2) * pitSide);
   pitComplex.quaternion.copy(pitQuat);
-  const garBodyMat = new THREE.MeshStandardMaterial({ color: '#222730', roughness: 0.45, metalness: 0.55 });
+  const garBodyMat = new THREE.MeshStandardMaterial({
+    map: concretePBR.map,
+    normalMap: concretePBR.normalMap,
+    roughnessMap: concretePBR.roughnessMap,
+    color: '#8892a0',
+    roughness: 0.62,
+    metalness: 0.25
+  });
   const garBody = new THREE.Mesh(new THREE.BoxGeometry(6.5, 5.2, 46), garBodyMat);
   garBody.position.set(0, 2.2, 0);
   garBody.castShadow = true;
   garBody.receiveShadow = true;
   const garRoof = new THREE.Mesh(new THREE.BoxGeometry(9.2, 0.55, 48), wallMat);
   garRoof.position.set(-pitSide * 1.4, 5.0, 0);
-  const bayLightMat = new THREE.MeshStandardMaterial({ color: '#fff3d6', emissive: '#ffdf9e', emissiveIntensity: 2.2, toneMapped: false });
+  const bayLightMat = new THREE.MeshStandardMaterial({ color: '#fff3d6', emissive: '#ffdf9e', emissiveIntensity: 2.4, toneMapped: false });
   const bayLight = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.2, 40), bayLightMat);
   bayLight.position.set(-pitSide * 3.3, 4.4, 0);
   pitComplex.add(garBody, garRoof, bayLight);
@@ -799,7 +839,7 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   startGroup.position.copy(startF.pos);
   startGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), startF.tangent);
 
-  const gantryMat = new THREE.MeshStandardMaterial({ color: '#1b2028', metalness: 0.8, roughness: 0.3 });
+  const gantryMat = new THREE.MeshStandardMaterial({ color: '#1b2028', metalness: 0.82, roughness: 0.28 });
   const pillarGeo = new THREE.BoxGeometry(0.95, 7.6, 0.95);
   const crossGeo = new THREE.BoxGeometry(startF.width + 4.8, 1.5, 1.2);
   const pL = new THREE.Mesh(pillarGeo, gantryMat);
@@ -810,7 +850,15 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   cross.position.set(0, 7.0, 0);
   const signMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(startF.width * 0.72, 1.15),
-    new THREE.MeshBasicMaterial({ map: sponsorTex, side: THREE.DoubleSide })
+    new THREE.MeshStandardMaterial({
+      map: sponsorTex,
+      emissive: new THREE.Color('#ffffff'),
+      emissiveMap: sponsorTex,
+      emissiveIntensity: 0.35,
+      roughness: 0.38,
+      metalness: 0.15,
+      side: THREE.DoubleSide
+    })
   );
   signMesh.position.set(0, 7.75, 0.62);
   pL.castShadow = true;
@@ -821,7 +869,12 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const sfStripTex = createCheckeredTexture();
   const sfStrip = new THREE.Mesh(
     new THREE.PlaneGeometry(startF.width - 0.5, 2.4),
-    new THREE.MeshBasicMaterial({ map: sfStripTex, side: THREE.DoubleSide })
+    new THREE.MeshStandardMaterial({
+      map: sfStripTex,
+      normalMap: asphaltPBR.normalMap,
+      roughness: 0.58,
+      side: THREE.DoubleSide
+    })
   );
   sfStrip.rotation.x = -Math.PI / 2;
   sfStrip.position.set(0, 0.05, 0);
@@ -830,7 +883,14 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   const countdownLights = [];
   const bulbGeo = new THREE.SphereGeometry(0.24, 14, 14);
   for (let b = 0; b < 5; b++) {
-    const bulbMat = new THREE.MeshBasicMaterial({ color: '#2b090c', toneMapped: false });
+    const bulbMat = new THREE.MeshStandardMaterial({
+      color: '#2b090c',
+      emissive: new THREE.Color('#2b090c'),
+      emissiveIntensity: 0.2,
+      roughness: 0.18,
+      metalness: 0.2,
+      toneMapped: false
+    });
     const bulb = new THREE.Mesh(bulbGeo, bulbMat);
     bulb.position.set((b - 2) * 1.15, 6.75, 0.65);
     startGroup.add(bulb);
@@ -840,17 +900,17 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   disposables.push(gantryMat, pillarGeo, crossGeo, signMesh.geometry, signMesh.material, sfStripTex, sfStrip.geometry, sfStrip.material, bulbGeo);
   root.add(startGroup);
 
-  // Realistic Biome Scenery Props
-  _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables);
+  // Realistic Biome Scenery Props (with AI PBR foliage/rocks/concrete & GPU wind vertex sway)
+  _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms);
 
-  // Optional 3D Optimal Racing Line Ribbon
+  // Animated 3D Optimal Racing Line Energy Flow Ribbon
   const lineGeo = buildRibbonGeometry(
     spline,
     (f) => f.optimalOffsetRatio * (f.width * 0.45) - 0.34,
     (f) => f.optimalOffsetRatio * (f.width * 0.45) + 0.34,
     0.045,
     1,
-    1
+    spline.totalLength / 6
   );
   const lCount = lineGeo.attributes.position.count;
   const colors = new Float32Array(lCount * 3);
@@ -866,11 +926,10 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     colors[vIdx * 3] = tmpC.r; colors[vIdx * 3 + 1] = tmpC.g; colors[vIdx * 3 + 2] = tmpC.b;
     colors[(vIdx + 1) * 3] = tmpC.r; colors[(vIdx + 1) * 3 + 1] = tmpC.g; colors[(vIdx + 1) * 3 + 2] = tmpC.b;
   }
-  lineGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  const lineMat = new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, opacity: 0.42, depthWrite: false, side: THREE.DoubleSide
-  });
+  lineGeo.setAttribute('aLineColor', new THREE.BufferAttribute(colors, 3));
+  const lineMat = createRacingLineEnergyMaterial(racingLineUniforms);
   const racingLineMesh = new THREE.Mesh(lineGeo, lineMat);
+  racingLineMesh.userData.skipSSAO = true;
   disposables.push(lineGeo, lineMat);
   root.add(racingLineMesh);
 
@@ -896,9 +955,19 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
 
   const setCountdownStage = (litCount, green = false) => {
     for (let i = 0; i < 5; i++) {
-      if (green) countdownLights[i].color.setRGB(0.2, 3.6, 0.6);
-      else if (i < litCount) countdownLights[i].color.setRGB(4.0, 0.15, 0.2);
-      else countdownLights[i].color.set('#2b090c');
+      if (green) {
+        countdownLights[i].color.set('#22c55e');
+        countdownLights[i].emissive.setRGB(0.25, 2.2, 0.55);
+        countdownLights[i].emissiveIntensity = 2.6;
+      } else if (i < litCount) {
+        countdownLights[i].color.set('#ef4444');
+        countdownLights[i].emissive.setRGB(2.4, 0.12, 0.16);
+        countdownLights[i].emissiveIntensity = 2.8;
+      } else {
+        countdownLights[i].color.set('#2b090c');
+        countdownLights[i].emissive.set('#2b090c');
+        countdownLights[i].emissiveIntensity = 0.2;
+      }
     }
   };
 
@@ -914,17 +983,31 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     const f = spline.sampleAtS(s);
     const gate = new THREE.Mesh(
       new THREE.BoxGeometry(f.width * labelWidthScale, 0.22, 0.32),
-      new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 0.78 })
+      new THREE.MeshStandardMaterial({
+        color: colorHex,
+        emissive: new THREE.Color(colorHex),
+        emissiveIntensity: 1.4,
+        roughness: 0.35,
+        transparent: true,
+        opacity: 0.85
+      })
     );
     gate.position.copy(f.pos).addScaledVector(f.up, 3.8);
     gate.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, -1), f.tangent);
+    gate.userData.skipSSAO = true;
     overlayGroup.add(gate);
 
     const postGeo = new THREE.CylinderGeometry(0.14, 0.14, 3.8, 8);
-    const postMat = new THREE.MeshBasicMaterial({ color: colorHex });
+    const postMat = new THREE.MeshStandardMaterial({
+      color: colorHex,
+      emissive: new THREE.Color(colorHex),
+      emissiveIntensity: 0.85,
+      roughness: 0.35
+    });
     for (const side of [-1, 1]) {
       const post = new THREE.Mesh(postGeo, postMat);
       post.position.copy(f.pos).addScaledVector(f.right, side * f.width * 0.5).addScaledVector(f.up, 1.9);
+      post.userData.skipSSAO = true;
       overlayGroup.add(post);
     }
   };
@@ -951,6 +1034,8 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
     root,
     roadUniforms,
     waterUniforms,
+    windUniforms,
+    racingLineUniforms,
     racingLineMesh,
     paintSnowRut,
     resetSnowRuts,
@@ -962,21 +1047,39 @@ export function buildCircuitScene(circuitDef, spline, weatherPreset) {
   };
 }
 
-function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables) {
+function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposables, windUniforms) {
   const N = spline.sampleCount;
   const dummy = new THREE.Object3D();
   const biome = circuitDef.biome;
   const isNight = !!weatherPreset.isNight || biome === 'bay';
+  const concretePBR = getConcreteWallPBR(1, 1);
 
-  // Multi-Layered Realistic Foliage Trees (Trunk + 3 Faceted Canopy Tiers with color variation)
+  // Wind-Swept PBR Textured Foliage Trees (Textured Bark + 3 Higher-Detail Conifer Canopies)
   if (['mountain', 'coastal', 'snow', 'rainforest', 'oval'].includes(biome)) {
     const treeCount = 210;
-    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.42, 4.4, 7);
-    const trunkMat = new THREE.MeshStandardMaterial({ color: '#422c1b', roughness: 0.95 });
+    const trunkGeo = new THREE.CylinderGeometry(0.24, 0.42, 4.4, 8);
+    const trunkMat = new THREE.MeshStandardMaterial({
+      map: concretePBR.map,
+      normalMap: concretePBR.normalMap,
+      normalScale: new THREE.Vector2(1.4, 1.4),
+      color: '#5c402c',
+      roughness: 0.94
+    });
     const tierGeo = biome === 'coastal'
-      ? new THREE.DodecahedronGeometry(1.6, 1)
-      : new THREE.DodecahedronGeometry(2.6, 1);
-    const tierMat = new THREE.MeshStandardMaterial({ roughness: 0.88, flatShading: true });
+      ? new THREE.IcosahedronGeometry(1.65, 2)
+      : new THREE.IcosahedronGeometry(2.55, 2);
+    const foliagePBR = getFoliageCanopyPBR();
+    const tierMat = applyWindFoliageShader(
+      new THREE.MeshStandardMaterial({
+        map: foliagePBR.map,
+        normalMap: foliagePBR.normalMap,
+        roughnessMap: foliagePBR.roughnessMap,
+        normalScale: new THREE.Vector2(1.1, 1.1),
+        roughness: 0.85,
+        metalness: 0.02
+      }),
+      windUniforms
+    );
 
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, treeCount);
     const canopies = new THREE.InstancedMesh(tierGeo, tierMat, treeCount * 3);
@@ -985,10 +1088,10 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     canopies.receiveShadow = true;
 
     const treePal = biome === 'snow'
-      ? ['#c4d6e8', '#8aa3bd', '#dce8f5']
+      ? ['#d4e3f2', '#bfd4e8', '#eff6ff']
       : biome === 'coastal'
-      ? ['#264f33', '#356640', '#487342']
-      : ['#1f4528', '#2a5934', '#396b3d'];
+      ? ['#c4dec2', '#d7ead1', '#e5f2dc']
+      : ['#c9dec5', '#daecd6', '#ecf5ea'];
     const cTmp = new THREE.Color();
 
     let cIdx = 0;
@@ -1040,16 +1143,21 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     root.add(trunks, canopies);
   }
 
-  // Stratified Sandstone Buttes / Alpine Crags
+  // Stratified Sandstone Buttes / Alpine Granite Crags (AI Rock Cliff PBR)
   if (['mountain', 'desert', 'snow'].includes(biome)) {
     const rockCount = 56;
     const rockGeo = biome === 'desert'
-      ? new THREE.CylinderGeometry(8, 16, 38, 7)
-      : new THREE.DodecahedronGeometry(11, 1);
+      ? new THREE.CylinderGeometry(8, 16, 38, 14, 3)
+      : new THREE.IcosahedronGeometry(11, 2);
+    const rockPBR = getRockCliffPBR();
     const rockMat = new THREE.MeshStandardMaterial({
-      color: biome === 'desert' ? '#b8502c' : biome === 'snow' ? '#8ea0b5' : '#5e646e',
-      roughness: 0.94,
-      flatShading: true
+      map: rockPBR.map,
+      normalMap: rockPBR.normalMap,
+      roughnessMap: rockPBR.roughnessMap,
+      normalScale: new THREE.Vector2(1.4, 1.4),
+      color: biome === 'desert' ? '#eb9b72' : biome === 'snow' ? '#d8e6f4' : '#d2d8e0',
+      roughness: 0.92,
+      metalness: 0.04
     });
     const rocks = new THREE.InstancedMesh(rockGeo, rockMat, rockCount);
     rocks.castShadow = true;
@@ -1073,15 +1181,18 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     root.add(rocks);
   }
 
-  // Modern Glass Curtain-Wall Skyscrapers (City & Tokyo Bay)
+  // Modern Glass Curtain-Wall Skyscrapers (City & Tokyo Bay — AI Facade PBR)
   if (['city', 'bay'].includes(biome)) {
     const bCount = 92;
     const bGeo = new THREE.BoxGeometry(16, 1, 16);
     const facPBR = getBuildingFacadePBR(isNight);
     const bMat = new THREE.MeshStandardMaterial({
       map: facPBR.map,
-      roughness: 0.24,
-      metalness: 0.65,
+      normalMap: facPBR.normalMap,
+      roughnessMap: facPBR.roughnessMap,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.26,
+      metalness: 0.62,
       emissive: isNight ? new THREE.Color('#ffffff') : new THREE.Color('#000000'),
       emissiveMap: isNight ? facPBR.emissiveMap : null,
       emissiveIntensity: isNight ? 1.45 : 0
@@ -1163,7 +1274,13 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
     const poleGeo = new THREE.CylinderGeometry(0.14, 0.18, 9.0, 6);
     const poleMat = new THREE.MeshStandardMaterial({ color: '#64748b', metalness: 0.75 });
     const bulbGeo = new THREE.BoxGeometry(1.5, 0.34, 0.55);
-    const bulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.6, 2.35, 1.8), toneMapped: false });
+    const bulbMat = new THREE.MeshStandardMaterial({
+      color: '#fff8e8',
+      emissive: new THREE.Color('#ffdfb0'),
+      emissiveIntensity: 3.6,
+      roughness: 0.2,
+      toneMapped: false
+    });
     const poles = new THREE.InstancedMesh(poleGeo, poleMat, lampCount);
     const bulbs = new THREE.InstancedMesh(bulbGeo, bulbMat, lampCount);
     for (let i = 0; i < lampCount; i++) {
@@ -1190,7 +1307,13 @@ function _populateBiomeScenery(root, circuitDef, spline, weatherPreset, disposab
   if (biome === 'coastal') {
     const villaCount = 20;
     const vGeo = new THREE.BoxGeometry(11, 6.5, 14);
-    const vMat = new THREE.MeshStandardMaterial({ color: '#f3e7d3', roughness: 0.75 });
+    const vMat = new THREE.MeshStandardMaterial({
+      map: concretePBR.map,
+      normalMap: concretePBR.normalMap,
+      roughnessMap: concretePBR.roughnessMap,
+      color: '#f3e7d3',
+      roughness: 0.82
+    });
     const roofGeo = new THREE.ConeGeometry(9.5, 3.0, 4);
     const roofMat = new THREE.MeshStandardMaterial({ color: '#b45332', roughness: 0.8 });
     const villas = new THREE.InstancedMesh(vGeo, vMat, villaCount);

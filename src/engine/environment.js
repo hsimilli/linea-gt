@@ -16,7 +16,9 @@ export class EnvironmentManager {
 
     // Physical Preetham Sky + Volumetric Clouds (Daylight / Sunset / Overcast / Rain / Snow / Heat)
     this.physicalSky = new Sky();
+    this._calibratePhysicalSkyShader(this.physicalSky);
     this.physicalSky.scale.setScalar(4500);
+    this.physicalSky.userData.skipSSAO = true;
     this.scene.add(this.physicalSky);
 
     // Night / Starry / Studio Dome (used when isNight or Showroom)
@@ -70,7 +72,6 @@ export class EnvironmentManager {
             float s = hash(floor(d * 260.0));
             if (s > 0.9968) col += vec3(0.85, 0.92, 1.0) * uNightStars;
           }
-          // Subtle moody night clouds
           if (d.y > 0.05) {
             vec2 cuv = d.xz / (d.y + 0.25) * 1.4 + vec2(uTime * 0.008, 0.0);
             float n = noise2(cuv) * 0.6 + noise2(cuv * 2.3) * 0.4;
@@ -82,19 +83,21 @@ export class EnvironmentManager {
     });
     this.skyDome = new THREE.Mesh(skyGeo, skyMat);
     this.skyDome.visible = false;
+    this.skyDome.userData.skipSSAO = true;
     this.scene.add(this.skyDome);
 
-    // Adaptive Shadow Directional Light + Hemisphere Light
+    // Adaptive Shadow Directional Light + Hemisphere Fill Light
     this.hemiLight = new THREE.HemisphereLight('#9ab4d6', '#2c332d', 0.85);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight('#fff4e0', 2.6);
+    this.sunLight = new THREE.DirectionalLight('#fff4e0', 2.4);
     this.sunLight.castShadow = true;
     this.sunLight.shadow.mapSize.set(2048, 2048);
     this.sunLight.shadow.camera.near = 5;
     this.sunLight.shadow.camera.far = 280;
     this.sunLight.shadow.bias = -0.0004;
     this.sunLight.shadow.normalBias = 0.02;
+    this.sunLight.shadow.radius = 2.4;
     this._setShadowExtent(42);
     this.scene.add(this.sunLight);
     this.scene.add(this.sunLight.target);
@@ -113,7 +116,7 @@ export class EnvironmentManager {
     this.cubeCamera = new THREE.CubeCamera(0.5, 500, this.cubeRenderTarget);
     this.scene.add(this.cubeCamera);
 
-    // Working Rearview Mirror RenderTarget & Camera (192x96 for crisp performance)
+    // Working Rearview Mirror RenderTarget & Camera
     this.mirrorTarget = new THREE.WebGLRenderTarget(192, 96);
     this.mirrorTarget.texture.wrapS = THREE.RepeatWrapping;
     this.mirrorTarget.texture.repeat.x = -1;
@@ -128,25 +131,23 @@ export class EnvironmentManager {
     this.windshieldTex = new THREE.CanvasTexture(this.windshieldCanvas);
     this.windshieldDrops = [];
 
-    this.particleTex = this._createSoftParticleTexture();
-
+    // GPU-driven Atmospheric, Rain, Snow, Tire Spray, and Collision Spark particle systems
+    this._buildAtmosphereGpuParticles();
     this._buildRainSystem();
     this._buildSnowSystem();
     this._buildSpraySystem();
+    this._buildSparkSystem();
   }
 
-  _createSoftParticleTexture() {
-    const c = document.createElement('canvas');
-    c.width = 64;
-    c.height = 64;
-    const ctx = c.getContext('2d');
-    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-    grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.95)');
-    grad.addColorStop(0.45, 'rgba(255, 255, 255, 0.45)');
-    grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 64, 64);
-    return new THREE.CanvasTexture(c);
+  _calibratePhysicalSkyShader(skyObj) {
+    if (!skyObj?.material?.fragmentShader) return;
+    skyObj.material.fragmentShader = skyObj.material.fragmentShader.replace(
+      /gl_FragColor\s*=\s*vec4\(\s*texColor\s*,\s*1\.0\s*\);/,
+      `vec3 linSky = max(texColor, vec3(0.0)) * 0.18;
+      vec3 compressedSky = linSky / (1.0 + linSky * 0.65);
+      gl_FragColor = vec4( compressedSky, 1.0 );`
+    );
+    skyObj.material.needsUpdate = true;
   }
 
   _setShadowExtent(halfSize) {
@@ -171,107 +172,406 @@ export class EnvironmentManager {
     }
   }
 
-  _buildRainSystem() {
-    this.rainCount = 750;
-    const positions = new Float32Array(this.rainCount * 2 * 3);
-    this.rainOffsets = [];
-    for (let i = 0; i < this.rainCount; i++) {
-      this.rainOffsets.push({
-        x: (Math.random() - 0.5) * 44,
-        y: Math.random() * 24,
-        z: (Math.random() - 0.5) * 44,
-        len: 0.7 + Math.random() * 0.7
-      });
+  _buildAtmosphereGpuParticles() {
+    this.atmoCount = 1200;
+    const dummyPos = new Float32Array(this.atmoCount * 3);
+    const offsets = new Float32Array(this.atmoCount * 3);
+    const seeds = new Float32Array(this.atmoCount);
+    const scales = new Float32Array(this.atmoCount);
+
+    for (let i = 0; i < this.atmoCount; i++) {
+      offsets[i * 3] = (Math.random() - 0.5) * 48;
+      offsets[i * 3 + 1] = Math.random() * 18;
+      offsets[i * 3 + 2] = (Math.random() - 0.5) * 48;
+      seeds[i] = Math.random();
+      scales[i] = 0.7 + Math.random() * 1.4;
     }
+
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    const mat = new THREE.LineBasicMaterial({ color: '#cfe3f7', transparent: true, opacity: 0.46 });
+    geo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+    geo.setAttribute('aOffset', new THREE.BufferAttribute(offsets, 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 1));
+    geo.setAttribute('aScale', new THREE.BufferAttribute(scales, 1));
+
+    this.atmoUniforms = {
+      uTime: { value: 0 },
+      uCameraPos: { value: new THREE.Vector3() },
+      uColor: { value: new THREE.Color('#ffdca8') },
+      uOpacity: { value: 0.35 }
+    };
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.atmoUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: true,
+      vertexShader: `
+        attribute vec3 aOffset;
+        attribute float aSeed;
+        attribute float aScale;
+        uniform float uTime;
+        uniform vec3 uCameraPos;
+        varying float vAlpha;
+        void main() {
+          vec3 box = vec3(48.0, 18.0, 48.0);
+          vec3 drift = vec3(
+            uTime * (0.45 + aSeed * 0.5) + sin(uTime * 0.8 + aSeed * 12.0) * 0.8,
+            sin(uTime * 0.65 + aSeed * 19.0) * 0.7,
+            cos(uTime * 0.7 + aSeed * 15.0) * 0.6
+          );
+          vec3 worldPos = mod(aOffset + drift - uCameraPos + 0.5 * box, box) - 0.5 * box + uCameraPos;
+          worldPos.y = max(0.25, worldPos.y);
+          vec4 mvPosition = modelViewMatrix * vec4(worldPos, 1.0);
+          float dist = length(mvPosition.xyz);
+          gl_PointSize = clamp(aScale * 26.0 / max(1.2, -mvPosition.z), 1.2, 6.5);
+          float fadeDist = smoothstep(2.0, 5.5, dist) * (1.0 - smoothstep(15.0, 24.0, dist));
+          float shimmer = 0.5 + 0.5 * sin(uTime * 2.2 + aSeed * 25.0);
+          vAlpha = fadeDist * shimmer;
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uColor;
+        uniform float uOpacity;
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - vec2(0.5));
+          if (d > 0.5) discard;
+          float soft = pow(1.0 - d * 2.0, 2.0);
+          gl_FragColor = vec4(uColor * 0.75, soft * vAlpha * uOpacity);
+        }
+      `
+    });
+
+    this.atmoPoints = new THREE.Points(geo, mat);
+    this.atmoPoints.frustumCulled = false;
+    this.atmoPoints.userData.skipSSAO = true;
+    this.scene.add(this.atmoPoints);
+  }
+
+  _buildRainSystem() {
+    this.rainCount = 1200;
+    const vertCount = this.rainCount * 2;
+    const dummyPos = new Float32Array(vertCount * 3);
+    const seeds = new Float32Array(vertCount * 3);
+    const endFlags = new Float32Array(vertCount);
+    const lens = new Float32Array(vertCount);
+
+    for (let i = 0; i < this.rainCount; i++) {
+      const sx = (Math.random() - 0.5) * 46;
+      const sy = Math.random() * 26;
+      const sz = (Math.random() - 0.5) * 46;
+      const l = 0.75 + Math.random() * 0.85;
+      for (let k = 0; k < 2; k++) {
+        const vi = i * 2 + k;
+        seeds[vi * 3] = sx;
+        seeds[vi * 3 + 1] = sy;
+        seeds[vi * 3 + 2] = sz;
+        endFlags[vi] = k;
+        lens[vi] = l;
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+    geo.setAttribute('aEndFlag', new THREE.BufferAttribute(endFlags, 1));
+    geo.setAttribute('aLen', new THREE.BufferAttribute(lens, 1));
+
+    this.rainUniforms = {
+      uTime: { value: 0 },
+      uCameraPos: { value: new THREE.Vector3() },
+      uForward: { value: new THREE.Vector3(0, 0, -1) },
+      uSpeedTilt: { value: 0 },
+      uFallSpeed: { value: 38.0 }
+    };
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.rainUniforms,
+      transparent: true,
+      depthWrite: false,
+      vertexShader: `
+        attribute vec3 aSeed;
+        attribute float aEndFlag;
+        attribute float aLen;
+        uniform float uTime;
+        uniform vec3 uCameraPos;
+        uniform vec3 uForward;
+        uniform float uSpeedTilt;
+        uniform float uFallSpeed;
+        varying float vTip;
+        void main() {
+          vec3 box = vec3(46.0, 26.0, 46.0);
+          vec3 fall = vec3(0.0, -uTime * uFallSpeed, 0.0);
+          vec3 worldPos = mod(aSeed + fall - uCameraPos + 0.5 * box, box) - 0.5 * box + uCameraPos;
+          worldPos += aEndFlag * vec3(-uForward.x * uSpeedTilt * 0.42 + 0.14, aLen, -uForward.z * uSpeedTilt * 0.42);
+          vTip = aEndFlag;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying float vTip;
+        void main() {
+          float a = mix(0.42, 0.14, vTip);
+          gl_FragColor = vec4(0.82, 0.90, 0.98, a);
+        }
+      `
+    });
+
     this.rainLines = new THREE.LineSegments(geo, mat);
     this.rainLines.frustumCulled = false;
     this.rainLines.visible = false;
+    this.rainLines.userData.skipSSAO = true;
     this.scene.add(this.rainLines);
   }
 
   _buildSnowSystem() {
-    this.snowCount = 900;
-    const positions = new Float32Array(this.snowCount * 3);
-    this.snowOffsets = [];
+    this.snowCount = 1400;
+    const dummyPos = new Float32Array(this.snowCount * 3);
+    const seeds = new Float32Array(this.snowCount * 3);
+    const phases = new Float32Array(this.snowCount);
+    const sizes = new Float32Array(this.snowCount);
+
     for (let i = 0; i < this.snowCount; i++) {
-      this.snowOffsets.push({
-        x: (Math.random() - 0.5) * 52,
-        y: Math.random() * 24,
-        z: (Math.random() - 0.5) * 52,
-        phase: Math.random() * Math.PI * 2
-      });
+      seeds[i * 3] = (Math.random() - 0.5) * 54;
+      seeds[i * 3 + 1] = Math.random() * 26;
+      seeds[i * 3 + 2] = (Math.random() - 0.5) * 54;
+      phases[i] = Math.random() * Math.PI * 2;
+      sizes[i] = 0.7 + Math.random() * 1.1;
     }
+
     const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    const mat = new THREE.PointsMaterial({
-      color: '#f8fbff',
-      map: this.particleTex,
-      alphaTest: 0.01,
-      size: 0.34,
+    geo.setAttribute('position', new THREE.BufferAttribute(dummyPos, 3));
+    geo.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+    geo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+
+    this.snowUniforms = {
+      uTime: { value: 0 },
+      uCameraPos: { value: new THREE.Vector3() }
+    };
+
+    const mat = new THREE.ShaderMaterial({
+      uniforms: this.snowUniforms,
       transparent: true,
-      opacity: 0.88,
-      depthWrite: false
+      depthWrite: false,
+      vertexShader: `
+        attribute vec3 aSeed;
+        attribute float aPhase;
+        attribute float aSize;
+        uniform float uTime;
+        uniform vec3 uCameraPos;
+        varying float vAlpha;
+        void main() {
+          vec3 box = vec3(54.0, 26.0, 54.0);
+          vec3 drift = vec3(
+            sin(uTime * 1.3 + aPhase) * 1.4,
+            -uTime * 3.8,
+            cos(uTime * 1.1 + aPhase * 1.3) * 1.1
+          );
+          vec3 worldPos = mod(aSeed + drift - uCameraPos + 0.5 * box, box) - 0.5 * box + uCameraPos;
+          vec4 mvPosition = modelViewMatrix * vec4(worldPos, 1.0);
+          gl_PointSize = clamp(aSize * 95.0 / max(1.0, -mvPosition.z), 2.0, 18.0);
+          float dist = length(mvPosition.xyz);
+          vAlpha = smoothstep(0.8, 3.0, dist) * (1.0 - smoothstep(18.0, 27.0, dist));
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying float vAlpha;
+        void main() {
+          float d = length(gl_PointCoord - vec2(0.5));
+          if (d > 0.5) discard;
+          float soft = pow(1.0 - d * 2.0, 1.6);
+          gl_FragColor = vec4(0.95, 0.98, 1.0, soft * vAlpha * 0.85);
+        }
+      `
     });
+
     this.snowPoints = new THREE.Points(geo, mat);
     this.snowPoints.frustumCulled = false;
     this.snowPoints.visible = false;
+    this.snowPoints.userData.skipSSAO = true;
     this.scene.add(this.snowPoints);
   }
 
   _buildSpraySystem() {
-    this.sprayMax = 520;
-    this.sprayPool = Array.from({ length: this.sprayMax }, () => ({
-      active: false, x: 0, y: -500, z: 0, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.6
-    }));
+    this.sprayMax = 560;
     this.sprayCursor = 0;
+
     const pos = new Float32Array(this.sprayMax * 3);
+    const vel = new Float32Array(this.sprayMax * 3);
+    const meta = new Float32Array(this.sprayMax * 4); // x=bornTime, y=maxLife, z=size, w=kind(0=water,1=snow,2=smoke)
+    for (let i = 0; i < this.sprayMax; i++) {
+      pos[i * 3 + 1] = -500;
+      meta[i * 4] = -100;
+      meta[i * 4 + 1] = 0.01;
+    }
+
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    this.sprayMat = new THREE.PointsMaterial({
-      color: '#dce8f5',
-      map: this.particleTex,
-      alphaTest: 0.01,
-      size: 1.15,
+    geo.setAttribute('aVel', new THREE.BufferAttribute(vel, 3));
+    geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 4));
+
+    this.sprayUniforms = { uTime: { value: 0 } };
+    this.sprayMat = new THREE.ShaderMaterial({
+      uniforms: this.sprayUniforms,
       transparent: true,
-      opacity: 0.34,
-      depthWrite: false
+      depthWrite: false,
+      vertexShader: `
+        attribute vec3 aVel;
+        attribute vec4 aMeta;
+        uniform float uTime;
+        varying float vLifeFrac;
+        varying float vKind;
+        void main() {
+          float age = uTime - aMeta.x;
+          float maxLife = max(0.01, aMeta.y);
+          if (age < 0.0 || age >= maxLife) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 0.0;
+            vLifeFrac = 1.0;
+            vKind = 0.0;
+            return;
+          }
+          vLifeFrac = age / maxLife;
+          vKind = aMeta.w;
+          vec3 worldPos = position + aVel * age + vec3(0.0, -1.45 * age * age, 0.0);
+          vec4 mvPosition = modelViewMatrix * vec4(worldPos, 1.0);
+          float expand = 0.75 + vLifeFrac * 1.65;
+          gl_PointSize = clamp(aMeta.z * expand * 280.0 / max(1.0, -mvPosition.z), 2.0, 64.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying float vLifeFrac;
+        varying float vKind;
+        void main() {
+          if (vLifeFrac >= 1.0) discard;
+          float d = length(gl_PointCoord - vec2(0.5));
+          if (d > 0.5) discard;
+          float puff = pow(1.0 - d * 2.0, 1.8);
+          float env = sin(vLifeFrac * 3.14159265);
+          vec3 col = vKind > 1.5
+            ? vec3(0.88, 0.90, 0.93)
+            : vKind > 0.5
+            ? vec3(0.95, 0.98, 1.0)
+            : vec3(0.82, 0.89, 0.96);
+          float baseOp = vKind > 1.5 ? 0.28 : vKind > 0.5 ? 0.44 : 0.34;
+          gl_FragColor = vec4(col, puff * env * baseOp);
+        }
+      `
     });
+
     this.sprayPoints = new THREE.Points(geo, this.sprayMat);
     this.sprayPoints.frustumCulled = false;
+    this.sprayPoints.userData.skipSSAO = true;
     this.scene.add(this.sprayPoints);
   }
 
-  emitTireSpray(pos, vel, amount = 1, kind = 'water') {
-    if (kind === 'smoke') {
-      this.sprayMat.color.set('#e5e7eb');
-      this.sprayMat.opacity = 0.25;
-      this.sprayMat.size = 1.1;
-    } else if (kind === 'snow') {
-      this.sprayMat.color.set('#f8fbff');
-      this.sprayMat.opacity = 0.42;
-      this.sprayMat.size = 0.9;
-    } else {
-      this.sprayMat.color.set('#d2e2f2');
-      this.sprayMat.opacity = 0.30;
-      this.sprayMat.size = 1.05;
+  _buildSparkSystem() {
+    this.sparkMax = 240;
+    this.sparkCursor = 0;
+
+    const pos = new Float32Array(this.sparkMax * 3);
+    const vel = new Float32Array(this.sparkMax * 3);
+    const meta = new Float32Array(this.sparkMax * 2); // x=bornTime, y=maxLife
+    for (let i = 0; i < this.sparkMax; i++) {
+      pos[i * 3 + 1] = -500;
+      meta[i * 2] = -100;
+      meta[i * 2 + 1] = 0.01;
     }
 
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aVel', new THREE.BufferAttribute(vel, 3));
+    geo.setAttribute('aMeta', new THREE.BufferAttribute(meta, 2));
+
+    this.sparkUniforms = { uTime: { value: 0 } };
+    this.sparkMat = new THREE.ShaderMaterial({
+      uniforms: this.sparkUniforms,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      vertexShader: `
+        attribute vec3 aVel;
+        attribute vec2 aMeta;
+        uniform float uTime;
+        varying float vLifeFrac;
+        void main() {
+          float age = uTime - aMeta.x;
+          float maxLife = max(0.01, aMeta.y);
+          if (age < 0.0 || age >= maxLife) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            gl_PointSize = 0.0;
+            vLifeFrac = 1.0;
+            return;
+          }
+          vLifeFrac = age / maxLife;
+          vec3 worldPos = position + aVel * age + vec3(0.0, -4.9 * age * age, 0.0);
+          vec4 mvPosition = modelViewMatrix * vec4(worldPos, 1.0);
+          gl_PointSize = clamp((1.0 - vLifeFrac * 0.6) * 90.0 / max(1.0, -mvPosition.z), 2.0, 16.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: `
+        varying float vLifeFrac;
+        void main() {
+          if (vLifeFrac >= 1.0) discard;
+          float d = length(gl_PointCoord - vec2(0.5));
+          if (d > 0.5) discard;
+          float core = pow(1.0 - d * 2.0, 1.8);
+          vec3 hdr = mix(vec3(4.5, 2.6, 0.5), vec3(3.2, 0.55, 0.08), vLifeFrac);
+          gl_FragColor = vec4(hdr * core, core * (1.0 - vLifeFrac));
+        }
+      `
+    });
+
+    this.sparkPoints = new THREE.Points(geo, this.sparkMat);
+    this.sparkPoints.frustumCulled = false;
+    this.sparkPoints.userData.skipSSAO = true;
+    this.scene.add(this.sparkPoints);
+  }
+
+  emitTireSpray(pos, vel, amount = 1, kind = 'water') {
+    const kCode = kind === 'smoke' ? 2.0 : kind === 'snow' ? 1.0 : 0.0;
+    const baseSize = kind === 'smoke' ? 1.25 : kind === 'snow' ? 0.92 : 1.08;
+    const posAttr = this.sprayPoints.geometry.attributes.position;
+    const velAttr = this.sprayPoints.geometry.attributes.aVel;
+    const metaAttr = this.sprayPoints.geometry.attributes.aMeta;
+
     for (let c = 0; c < amount; c++) {
-      const p = this.sprayPool[this.sprayCursor];
+      const idx = this.sprayCursor;
       this.sprayCursor = (this.sprayCursor + 1) % this.sprayMax;
-      p.active = true;
-      p.x = pos.x + (Math.random() - 0.5) * 0.45;
-      p.y = pos.y + 0.16;
-      p.z = pos.z + (Math.random() - 0.5) * 0.45;
-      p.vx = vel.x * 0.28 + (Math.random() - 0.5) * 2.2;
-      p.vy = 1.1 + Math.random() * 2.2;
-      p.vz = vel.z * 0.28 + (Math.random() - 0.5) * 2.2;
-      p.life = 0;
-      p.maxLife = 0.36 + Math.random() * 0.32;
+      posAttr.setXYZ(idx, pos.x + (Math.random() - 0.5) * 0.45, pos.y + 0.16, pos.z + (Math.random() - 0.5) * 0.45);
+      velAttr.setXYZ(idx, vel.x * 0.28 + (Math.random() - 0.5) * 2.2, 1.2 + Math.random() * 2.1, vel.z * 0.28 + (Math.random() - 0.5) * 2.2);
+      metaAttr.setXYZW(idx, this.time, 0.38 + Math.random() * 0.34, baseSize * (0.85 + Math.random() * 0.35), kCode);
     }
+    posAttr.needsUpdate = true;
+    velAttr.needsUpdate = true;
+    metaAttr.needsUpdate = true;
+  }
+
+  emitSparks(pos, vel, amount = 14) {
+    if (!pos) return;
+    const posAttr = this.sparkPoints.geometry.attributes.position;
+    const velAttr = this.sparkPoints.geometry.attributes.aVel;
+    const metaAttr = this.sparkPoints.geometry.attributes.aMeta;
+    const vx = vel ? vel.x * 0.45 : 0;
+    const vz = vel ? vel.z * 0.45 : 0;
+
+    for (let c = 0; c < amount; c++) {
+      const idx = this.sparkCursor;
+      this.sparkCursor = (this.sparkCursor + 1) % this.sparkMax;
+      posAttr.setXYZ(idx, pos.x + (Math.random() - 0.5) * 0.6, pos.y + 0.32 + Math.random() * 0.25, pos.z + (Math.random() - 0.5) * 0.6);
+      velAttr.setXYZ(idx, vx + (Math.random() - 0.5) * 11, 2.2 + Math.random() * 5.8, vz + (Math.random() - 0.5) * 11);
+      metaAttr.setXY(idx, this.time, 0.35 + Math.random() * 0.35);
+    }
+    posAttr.needsUpdate = true;
+    velAttr.needsUpdate = true;
+    metaAttr.needsUpdate = true;
   }
 
   applyShowroomEnvironment() {
@@ -281,15 +581,17 @@ export class EnvironmentManager {
     this.skyUniforms.uHorizonColor.value.set('#181f2c');
     this.skyUniforms.uNightStars.value = 0.0;
 
-    this.scene.fog = new THREE.FogExp2('#0e121a', 0.012);
-    this.sunLight.intensity = 1.6;
+    this.scene.fog = new THREE.FogExp2('#0e121a', 0.011);
+    this.sunLight.intensity = 1.85;
     this.sunLight.color.set('#fff9f0');
     this.sunLight.position.set(8, 14, 9);
     this.sunLight.target.position.set(0, 0, 0);
     this._setShadowExtent(8);
-    this.hemiLight.intensity = 0.7;
+    this.hemiLight.intensity = 0.72;
     this.rainLines.visible = false;
     this.snowPoints.visible = false;
+    this.atmoUniforms.uColor.value.set('#8ab4f8');
+    this.atmoUniforms.uOpacity.value = 0.12;
     this.headlightL.intensity = 0;
     this.headlightR.intensity = 0;
 
@@ -298,8 +600,12 @@ export class EnvironmentManager {
       this.envRT = null;
     }
     const studioEnv = new RoomEnvironment();
-    // Add crisp automotive linear softboxes to RoomEnvironment IBL
-    const stripMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(4.5, 4.7, 5.0) });
+    const stripMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      emissive: new THREE.Color('#f4f8ff'),
+      emissiveIntensity: 4.5,
+      roughness: 0.1
+    });
     const stripGeo = new THREE.BoxGeometry(8, 0.15, 0.55);
     for (const sz of [-2.2, 0, 2.2]) {
       const strip = new THREE.Mesh(stripGeo, stripMat);
@@ -308,7 +614,7 @@ export class EnvironmentManager {
     }
     this.envRT = this.pmrem.fromScene(studioEnv, 0.03);
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = 0.92;
+    this.scene.environmentIntensity = 1.05;
     studioEnv.dispose();
     stripGeo.dispose();
     stripMat.dispose();
@@ -338,31 +644,50 @@ export class EnvironmentManager {
       this.physicalSky.visible = true;
       const u = this.physicalSky.material.uniforms;
       u.sunPosition.value.copy(this.sunDirVec).multiplyScalar(4000);
-      u.turbidity.value = weatherPreset.id === 'sunset' ? 9.5 : weatherPreset.id === 'heat' ? 11.0 : weatherPreset.rainIntensity > 0 ? 10 : 3.2;
-      u.rayleigh.value = weatherPreset.id === 'sunset' ? 3.2 : weatherPreset.rainIntensity > 0 ? 1.2 : 2.1;
-      u.mieCoefficient.value = weatherPreset.id === 'sunset' ? 0.008 : 0.004;
+      u.turbidity.value = weatherPreset.id === 'sunset' ? 7.0 : weatherPreset.id === 'heat' ? 8.5 : weatherPreset.rainIntensity > 0 ? 8.0 : 2.4;
+      u.rayleigh.value = weatherPreset.id === 'sunset' ? 2.8 : weatherPreset.rainIntensity > 0 ? 1.0 : 1.8;
+      u.mieCoefficient.value = weatherPreset.id === 'sunset' ? 0.005 : 0.003;
       u.mieDirectionalG.value = 0.82;
-      u.cloudCoverage.value = weatherPreset.rainIntensity > 0.3 ? 0.78 : weatherPreset.id === 'overcast' ? 0.70 : weatherPreset.id === 'clear' ? 0.36 : 0.45;
-      u.cloudDensity.value = weatherPreset.rainIntensity > 0.3 ? 0.72 : 0.42;
+      u.cloudCoverage.value = weatherPreset.rainIntensity > 0.3 ? 0.80 : weatherPreset.id === 'overcast' ? 0.72 : weatherPreset.id === 'clear' ? 0.36 : 0.44;
+      u.cloudDensity.value = weatherPreset.rainIntensity > 0.3 ? 0.72 : 0.45;
       u.cloudElevation.value = 0.52;
-      u.showSunDisc.value = weatherPreset.rainIntensity > 0.3 ? 0.0 : 1.0;
+      u.showSunDisc.value = 0.0;
     }
 
     this.sunLight.color.set(weatherPreset.sunColor);
-    this.sunLight.intensity = isNight ? weatherPreset.sunIntensity : Math.min(1.65, weatherPreset.sunIntensity * 0.62);
+    this.sunLight.intensity = isNight ? weatherPreset.sunIntensity * 1.15 : Math.min(2.05, weatherPreset.sunIntensity * 0.78);
     this.hemiLight.color.set(weatherPreset.ambientColor);
     this.hemiLight.groundColor.set(weatherPreset.fogColor);
-    this.hemiLight.intensity = isNight ? weatherPreset.ambientIntensity * 0.85 : Math.min(0.65, weatherPreset.ambientIntensity * 0.55);
+    this.hemiLight.intensity = isNight ? weatherPreset.ambientIntensity * 0.92 : Math.min(0.75, weatherPreset.ambientIntensity * 0.60);
 
     this.scene.fog = new THREE.FogExp2(weatherPreset.fogColor, weatherPreset.fogDensity || 0.00055);
     this.rainLines.visible = (weatherPreset.rainIntensity || 0) > 0.05;
+    this.rainUniforms.uFallSpeed.value = 30 + (weatherPreset.rainIntensity || 0.7) * 18;
     this.snowPoints.visible = (weatherPreset.snowIntensity || 0) > 0.05;
 
-    const headOn = isNight || (weatherPreset.rainIntensity || 0) > 0.4;
-    this.headlightL.intensity = headOn ? 7.5 : 0.0;
-    this.headlightR.intensity = headOn ? 7.5 : 0.0;
+    // Atmosphere GPU particle tint & opacity per weather
+    if (weatherPreset.id === 'heat') {
+      this.atmoUniforms.uColor.value.set('#ffcf96');
+      this.atmoUniforms.uOpacity.value = 0.28;
+    } else if (weatherPreset.id === 'sunset') {
+      this.atmoUniforms.uColor.value.set('#ffc878');
+      this.atmoUniforms.uOpacity.value = 0.28;
+    } else if ((weatherPreset.snowIntensity || 0) > 0.1) {
+      this.atmoUniforms.uColor.value.set('#dceeff');
+      this.atmoUniforms.uOpacity.value = 0.20;
+    } else if ((weatherPreset.rainIntensity || 0) > 0.1) {
+      this.atmoUniforms.uColor.value.set('#9ec5e6');
+      this.atmoUniforms.uOpacity.value = 0.16;
+    } else {
+      this.atmoUniforms.uColor.value.set('#f5e8c8');
+      this.atmoUniforms.uOpacity.value = isNight ? 0.18 : 0.22;
+    }
 
-    // Bake HDR PMREM Environment from active Sky and calibrate intensity to avoid washing out dark asphalt & paint
+    const headOn = isNight || (weatherPreset.rainIntensity || 0) > 0.4;
+    this.headlightL.intensity = headOn ? 8.2 : 0.0;
+    this.headlightR.intensity = headOn ? 8.2 : 0.0;
+
+    // Bake HDR PMREM Environment from active Sky for PBR ambient reflections
     if (this.envRT) {
       this.envRT.dispose();
       this.envRT = null;
@@ -373,6 +698,7 @@ export class EnvironmentManager {
       bakeScene.add(domeClone);
     } else {
       const skyClone = new Sky();
+      this._calibratePhysicalSkyShader(skyClone);
       skyClone.scale.setScalar(100);
       Object.keys(this.physicalSky.material.uniforms).forEach((k) => {
         skyClone.material.uniforms[k].value = this.physicalSky.material.uniforms[k].value;
@@ -382,7 +708,7 @@ export class EnvironmentManager {
     }
     this.envRT = this.pmrem.fromScene(bakeScene, 0.04);
     this.scene.environment = this.envRT.texture;
-    this.scene.environmentIntensity = isNight ? 0.55 : 0.22;
+    this.scene.environmentIntensity = isNight ? 0.62 : 0.65;
   }
 
   update(dt, camera, focusCarState, allCars, circuitBuilt, trackSpline, quality = 'high') {
@@ -398,9 +724,16 @@ export class EnvironmentManager {
     if (camera) {
       this.skyDome.position.copy(camera.position);
       this.physicalSky.position.copy(camera.position);
+      this.atmoUniforms.uCameraPos.value.copy(camera.position);
+      this.rainUniforms.uCameraPos.value.copy(camera.position);
+      this.snowUniforms.uCameraPos.value.copy(camera.position);
     }
+    this.atmoUniforms.uTime.value = this.time;
+    this.rainUniforms.uTime.value = this.time;
+    this.snowUniforms.uTime.value = this.time;
+    this.sprayUniforms.uTime.value = this.time;
+    this.sparkUniforms.uTime.value = this.time;
 
-    // Adaptive shadow frustum centered near player car
     if (focusCarState) {
       const targetPos = focusCarState.pos;
       const extent = focusCarState.speedKmh > 220 ? 58 : focusCarState.speedKmh < 80 ? 32 : 44;
@@ -410,6 +743,9 @@ export class EnvironmentManager {
       const sz = Math.round(targetPos.z / snap) * snap;
       this.sunLight.target.position.set(sx, targetPos.y, sz);
       this.sunLight.position.copy(this.sunLight.target.position).addScaledVector(this.sunDirVec, 115);
+
+      this.rainUniforms.uSpeedTilt.value = Math.min(2.2, focusCarState.speedMps * 0.04);
+      this.rainUniforms.uForward.value.copy(focusCarState.forward);
 
       if (this.headlightL.intensity > 0) {
         const fwd = focusCarState.forward;
@@ -427,45 +763,11 @@ export class EnvironmentManager {
       this.sunLight.intensity = flash ? 7.5 : w.sunIntensity;
     }
 
-    // Rain particle kinematics
-    if (this.rainLines.visible && camera) {
-      const posAttr = this.rainLines.geometry.attributes.position;
-      const camP = camera.position;
-      const speedTilt = focusCarState ? Math.min(2.2, focusCarState.speedMps * 0.04) : 0;
-      const fwd = focusCarState ? focusCarState.forward : new THREE.Vector3(0, 0, -1);
-
-      for (let i = 0; i < this.rainCount; i++) {
-        const o = this.rainOffsets[i];
-        o.y -= (28 + (w.rainIntensity || 0.7) * 18) * dt;
-        if (o.y < -2) o.y = 22;
-        const rx = camP.x + o.x;
-        const ry = camP.y + o.y - 4;
-        const rz = camP.z + o.z;
-        posAttr.setXYZ(i * 2, rx, ry, rz);
-        posAttr.setXYZ(i * 2 + 1, rx - fwd.x * speedTilt * 0.35, ry + o.len, rz - fwd.z * speedTilt * 0.35);
-      }
-      posAttr.needsUpdate = true;
-    }
-
-    // Snowfall particles
-    if (this.snowPoints.visible && camera) {
-      const posAttr = this.snowPoints.geometry.attributes.position;
-      const camP = camera.position;
-      for (let i = 0; i < this.snowCount; i++) {
-        const o = this.snowOffsets[i];
-        o.y -= 3.6 * dt;
-        o.x += Math.sin(this.time * 1.5 + o.phase) * 0.8 * dt;
-        if (o.y < -2) o.y = 22;
-        posAttr.setXYZ(i, camP.x + o.x, camP.y + o.y - 4, camP.z + o.z);
-      }
-      posAttr.needsUpdate = true;
-    }
-
-    // Tire spray / drift smoke / snow ruts
+    // Emit GPU-driven tire spray, drift smoke & snow ruts
     for (const c of allCars) {
       if (c.speedKmh > 38) {
         if ((w.wetness || 0) > 0.3) {
-          if (Math.random() < (w.wetness || 0) * 0.8) {
+          if (Math.random() < (w.wetness || 0) * 0.85) {
             const rearL = c.pos.clone().addScaledVector(c.forward, -1.35).addScaledVector(c.right, -0.78);
             const rearR = c.pos.clone().addScaledVector(c.forward, -1.35).addScaledVector(c.right, 0.78);
             this.emitTireSpray(rearL, c.vel, 1, 'water');
@@ -476,7 +778,7 @@ export class EnvironmentManager {
             circuitBuilt.paintSnowRut(c.s, c.lateral - 0.78, 16, 0.42);
             circuitBuilt.paintSnowRut(c.s, c.lateral + 0.78, 16, 0.42);
           }
-          if (Math.random() < 0.65) {
+          if (Math.random() < 0.7) {
             const rear = c.pos.clone().addScaledVector(c.forward, -1.4).addScaledVector(c.right, (Math.random() > 0.5 ? 0.78 : -0.78));
             this.emitTireSpray(rear, c.vel, 1, 'snow');
           }
@@ -486,28 +788,6 @@ export class EnvironmentManager {
         }
       }
     }
-
-    // Step pooled particles
-    const sprayAttr = this.sprayPoints.geometry.attributes.position;
-    for (let i = 0; i < this.sprayMax; i++) {
-      const p = this.sprayPool[i];
-      if (!p.active) {
-        sprayAttr.setXYZ(i, 0, -500, 0);
-        continue;
-      }
-      p.life += dt;
-      if (p.life >= p.maxLife) {
-        p.active = false;
-        sprayAttr.setXYZ(i, 0, -500, 0);
-        continue;
-      }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.z += p.vz * dt;
-      p.vy -= 2.8 * dt;
-      sprayAttr.setXYZ(i, p.x, p.y, p.z);
-    }
-    sprayAttr.needsUpdate = true;
 
     this._updateWindshieldDrops(dt, w.rainIntensity || 0, focusCarState ? focusCarState.wiperPhase : 0);
 
@@ -540,9 +820,15 @@ export class EnvironmentManager {
       }
     }
 
-    // Animate shimmering coastal/bay water if present
     if (circuitBuilt && circuitBuilt.waterUniforms) {
       circuitBuilt.waterUniforms.uTime.value = this.time;
+    }
+    if (circuitBuilt && circuitBuilt.windUniforms) {
+      circuitBuilt.windUniforms.uTime.value = this.time;
+      circuitBuilt.windUniforms.uWindStrength.value = (w.rainIntensity || 0) > 0.3 ? 1.65 : 0.95;
+    }
+    if (circuitBuilt && circuitBuilt.racingLineUniforms) {
+      circuitBuilt.racingLineUniforms.uTime.value = this.time;
     }
   }
 
@@ -650,16 +936,19 @@ export class EnvironmentManager {
     this.cubeRenderTarget.dispose();
     this.mirrorTarget.dispose();
     this.windshieldTex.dispose();
-    if (this.particleTex) this.particleTex.dispose();
     this.physicalSky.geometry.dispose();
     this.physicalSky.material.dispose();
     this.skyDome.geometry.dispose();
     this.skyDome.material.dispose();
+    this.atmoPoints.geometry.dispose();
+    this.atmoPoints.material.dispose();
     this.rainLines.geometry.dispose();
     this.rainLines.material.dispose();
     this.snowPoints.geometry.dispose();
     this.snowPoints.material.dispose();
     this.sprayPoints.geometry.dispose();
     this.sprayMat.dispose();
+    this.sparkPoints.geometry.dispose();
+    this.sparkMat.dispose();
   }
 }

@@ -149,6 +149,7 @@ export class DamageSystem {
 
     if (carVisual.crackMat && frontDmgPct > 42) {
       carVisual.crackMat.opacity = Math.min(0.65, (frontDmgPct - 42) / 70);
+      if (carVisual.crackMesh) carVisual.crackMesh.visible = true;
     }
 
     carVisual.compositeTexture();
@@ -171,6 +172,7 @@ export class DamageSystem {
       }
       carVisual.damageCtx.clearRect(0, 0, 512, 512);
       if (carVisual.crackMat) carVisual.crackMat.opacity = 0;
+      if (carVisual.crackMesh) carVisual.crackMesh.visible = false;
       carVisual.compositeTexture();
     }
   }

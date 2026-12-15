@@ -11,6 +11,7 @@ import { EnvironmentManager } from '../engine/environment.js';
 import { PostProcessPipeline } from '../engine/postProcess.js';
 import { ReplayManager } from '../engine/replay.js';
 import { PhotoModeController } from '../engine/photoMode.js';
+import { setTextureAnisotropy, getCarbonPBR, getConcreteWallPBR } from '../engine/textures.js';
 import { CornerLabManager } from './cornerLab.js';
 
 export const CAMERA_NAMES = ['Chase Far', 'Chase Close', 'Cockpit', 'Bonnet', 'Bumper'];
@@ -32,8 +33,10 @@ export class RaceController {
     this.renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
     this.renderer.setSize(window.innerWidth, window.innerHeight, false);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    this.renderer.toneMapping = THREE.NoToneMapping;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.0;
+    setTextureAnisotropy(this.renderer.capabilities.getMaxAnisotropy());
 
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.25, 2400);
@@ -155,26 +158,53 @@ export class RaceController {
 
     if (!this.showroomGroup) {
       this.showroomGroup = new THREE.Group();
+      const carbonPBR = getCarbonPBR();
+      const floorPBR = getConcreteWallPBR(14, 14);
+      const wallPBR = getConcreteWallPBR(6, 2);
 
-      // Brushed dark basalt turntable + aluminum rim
+      // Woven carbon-trimmed motorsport turntable stage
       const stage = new THREE.Mesh(
         new THREE.CylinderGeometry(4.2, 4.45, 0.22, 64),
-        new THREE.MeshStandardMaterial({ color: '#171b22', roughness: 0.22, metalness: 0.78 })
+        new THREE.MeshStandardMaterial({
+          map: carbonPBR.map,
+          normalMap: carbonPBR.normalMap,
+          roughnessMap: carbonPBR.roughnessMap,
+          normalScale: new THREE.Vector2(0.28, 0.28),
+          color: '#262c36',
+          roughness: 0.34,
+          metalness: 0.48
+        })
       );
       stage.position.y = -0.11;
       stage.receiveShadow = true;
 
       const trimRing = new THREE.Mesh(
         new THREE.RingGeometry(4.15, 4.24, 64),
-        new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 0.25, 0.35), side: THREE.DoubleSide, toneMapped: false })
+        new THREE.MeshStandardMaterial({
+          color: '#ff2b3a',
+          emissive: new THREE.Color('#ff1f33'),
+          emissiveIntensity: 3.4,
+          roughness: 0.2,
+          side: THREE.DoubleSide,
+          toneMapped: false
+        })
       );
       trimRing.rotation.x = -Math.PI / 2;
       trimRing.position.y = 0.005;
+      trimRing.userData.skipSSAO = true;
 
-      // Reflective polished epoxy studio floor
+      // Matte-satin concrete showroom floor
       const floor = new THREE.Mesh(
         new THREE.PlaneGeometry(80, 80),
-        new THREE.MeshStandardMaterial({ color: '#0c0f15', roughness: 0.14, metalness: 0.42 })
+        new THREE.MeshStandardMaterial({
+          map: floorPBR.map,
+          normalMap: floorPBR.normalMap,
+          roughnessMap: floorPBR.roughnessMap,
+          normalScale: new THREE.Vector2(0.16, 0.16),
+          color: '#1b2029',
+          roughness: 0.44,
+          metalness: 0.18
+        })
       );
       floor.rotation.x = -Math.PI / 2;
       floor.position.y = -0.22;
@@ -183,12 +213,27 @@ export class RaceController {
       // Architectural studio backdrop cyclorama cylinder
       const wall = new THREE.Mesh(
         new THREE.CylinderGeometry(28, 28, 16, 48, 1, true),
-        new THREE.MeshStandardMaterial({ color: '#11151d', roughness: 0.65, metalness: 0.15, side: THREE.BackSide })
+        new THREE.MeshStandardMaterial({
+          map: wallPBR.map,
+          normalMap: wallPBR.normalMap,
+          roughnessMap: wallPBR.roughnessMap,
+          normalScale: new THREE.Vector2(0.18, 0.18),
+          color: '#10141c',
+          roughness: 0.78,
+          metalness: 0.08,
+          side: THREE.BackSide
+        })
       );
       wall.position.y = 7.5;
 
       // Overhead Linear LED Softbox Light Strips (create crisp automotive clearcoat specular ribbons + HDR bloom!)
-      const softboxMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(3.6, 3.8, 4.2), toneMapped: false });
+      const softboxMat = new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        emissive: new THREE.Color('#eef6ff'),
+        emissiveIntensity: 3.6,
+        roughness: 0.1,
+        toneMapped: false
+      });
       const softboxGeo = new THREE.BoxGeometry(8.5, 0.08, 0.34);
       for (const zPos of [-2.4, -1.2, 0, 1.2, 2.4]) {
         const bar = new THREE.Mesh(softboxGeo, softboxMat);
@@ -197,10 +242,10 @@ export class RaceController {
       }
 
       // Studio Accent Rim & Key Lights
-      const keySpot = new THREE.SpotLight('#fff6eb', 65, 32, 0.72, 0.55, 1.0);
+      const keySpot = new THREE.SpotLight('#fff6eb', 40, 32, 0.72, 0.55, 1.0);
       keySpot.position.set(5.5, 7.5, 5.5);
       keySpot.castShadow = true;
-      const coolFill = new THREE.PointLight('#4da6ff', 14, 24);
+      const coolFill = new THREE.PointLight('#4da6ff', 15, 24);
       coolFill.position.set(-5.5, 2.6, -4.5);
       const warmRim = new THREE.PointLight('#ff8a3d', 12, 24);
       warmRim.position.set(5.0, 2.4, -5.0);
@@ -682,18 +727,18 @@ export class RaceController {
     );
     this.camera.lookAt(offsetX, 0.56, 0);
 
-    this._showroomFrame = (this._showroomFrame || 0) + 1;
-    if (this.showroomCarVisual && this._showroomFrame % 60 === 1) {
-      this.showroomCarVisual.root.visible = false;
-      this.env.cubeCamera.position.set(0, 1.0, 0);
-      this.env.cubeCamera.update(this.renderer, this.scene);
-      this.showroomCarVisual.root.visible = true;
-    }
+    const settings = this.storage.getSettings();
+    this.env.time += dt;
+    this.env.atmoUniforms.uTime.value = this.env.time;
+    this.env.atmoUniforms.uCameraPos.value.copy(this.camera.position);
+
     this.postProcess.render(this.scene, this.camera, dt, {
-      exposure: 1.12,
-      bloomStrength: 0.45,
+      exposure: 1.04,
+      bloomStrength: 0.24,
+      bloomThreshold: 2.15,
       gradingId: 0,
-      grain: 0.008
+      grain: 0.008,
+      quality: settings.graphicsQuality || 'high'
     });
   }
 
@@ -780,6 +825,7 @@ export class RaceController {
         onShift: (c) => { if (c.isPlayer && c.playerIndex === 0) this.audio.playShiftPop(); },
         onImpact: (c, evt) => {
           this.replay.recordDamageEvent(c.id, evt);
+          this.env.emitSparks(c.pos, c.vel, 12);
           if (c.isPlayer) this.audio.playImpact(evt.severity);
         }
       });
@@ -805,6 +851,8 @@ export class RaceController {
     }
 
     resolveCarCollisions(this.carStates, this.carVisuals, this.simTime, (a, b, sep) => {
+      const mid = a.pos.clone().lerp(b.pos, 0.5);
+      this.env.emitSparks(mid, a.vel, 16);
       if (a.isPlayer || b.isPlayer) this.audio.playImpact(Math.min(1, sep / 14));
     });
 
@@ -820,6 +868,9 @@ export class RaceController {
     if (p1 && this.ghostVisuals.length > 0) {
       this.ghostRecorder.record(p1, p1.currentLapTime, dt);
       for (const gv of this.ghostVisuals) {
+        if (gv.visual.shaderUniforms?.uTime) {
+          gv.visual.shaderUniforms.uTime.value = this.simTime;
+        }
         const sample = sampleGhostAtTime(gv.data, p1.currentLapTime);
         if (sample) {
           gv.visual.root.position.set(sample.x, sample.y, sample.z);
@@ -1041,20 +1092,21 @@ export class RaceController {
       }
       this.renderer.setScissorTest(false);
       this.renderer.setViewport(0, 0, w, h);
-      this.renderer.toneMapping = THREE.NoToneMapping;
     } else {
       this.camera.aspect = w / h;
       this._updateFollowCamera(this.camera, 0, p1, dt);
       const speedBlur = Math.max(0, Math.min(1, (p1.speedKmh - 170) / 210));
-      const outdoorExp = this.weather.isNight ? 1.06 : (this.weather.rainIntensity > 0.2 || this.weather.id === 'overcast') ? 0.78 : 0.68;
+      const outdoorExp = this.weather.isNight ? 1.10 : (this.weather.rainIntensity > 0.2 || this.weather.id === 'overcast') ? 0.96 : 0.94;
       this.postProcess.render(this.scene, this.camera, dt, {
         heatHaze: this.weather.heatHaze || 0,
-        bloomStrength: this.weather.isNight ? 0.48 : 0.26,
+        bloomStrength: this.weather.isNight ? 0.42 : 0.22,
+        bloomThreshold: this.weather.isNight ? 1.55 : 1.75,
         speedBlur,
         exposure: outdoorExp,
         gradingId: 0,
         vignette: 0.14,
-        grain: 0.008
+        grain: 0.008,
+        quality
       });
     }
 
@@ -1140,6 +1192,9 @@ export class RaceController {
     this.replay.computeReplayCamera(this.camera, camMode, focusCar, this.spline, t, this.replayOrbit);
     if (this.circuitBuilt) {
       this.circuitBuilt.roadUniforms.uTime.value = t;
+      if (this.circuitBuilt.waterUniforms) this.circuitBuilt.waterUniforms.uTime.value = t;
+      if (this.circuitBuilt.windUniforms) this.circuitBuilt.windUniforms.uTime.value = t;
+      if (this.circuitBuilt.racingLineUniforms) this.circuitBuilt.racingLineUniforms.uTime.value = t;
     }
     this.env.skyDome.position.copy(this.camera.position);
     this.env.physicalSky.position.copy(this.camera.position);
@@ -1149,14 +1204,18 @@ export class RaceController {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.postProcess.resize(w, h);
-    const replayExp = this.weather?.isNight ? 1.06 : 0.72;
+    const isNight = !!this.weather?.isNight;
+    const replayExp = isNight ? 1.10 : 0.94;
+    const settings = this.storage.getSettings();
     this.postProcess.render(this.scene, this.camera, dt, {
       heatHaze: this.weather?.heatHaze || 0,
-      bloomStrength: 0.30,
+      bloomStrength: isNight ? 0.36 : 0.22,
+      bloomThreshold: isNight ? 1.55 : 1.75,
       exposure: replayExp,
       gradingId: 1,
       vignette: 0.16,
-      grain: 0.012
+      grain: 0.012,
+      quality: settings.graphicsQuality || 'high'
     });
   }
 
@@ -1164,10 +1223,12 @@ export class RaceController {
     this.photoMode.applyCamera(this.camera);
     this.env.skyDome.position.copy(this.camera.position);
     this.env.physicalSky.position.copy(this.camera.position);
+    const settings = this.storage.getSettings();
     const params = {
       ...this.photoMode.getPostParams(),
-      bloomStrength: 0.46,
-      heatHaze: this.weather?.heatHaze || 0
+      bloomStrength: 0.32,
+      heatHaze: this.weather?.heatHaze || 0,
+      quality: settings.graphicsQuality || 'high'
     };
     this.postProcess.render(this.scene, this.camera, dt, params);
   }
